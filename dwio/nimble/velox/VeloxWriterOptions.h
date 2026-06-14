@@ -1,0 +1,253 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#pragma once
+
+#include "dwio/nimble/common/MetricsLogger.h"
+#include "dwio/nimble/common/Types.h"
+#include "dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "dwio/nimble/index/IndexConfig.h"
+#include "dwio/nimble/velox/BufferGrowthPolicy.h"
+#include "dwio/nimble/velox/EncodingLayoutTree.h"
+#include "dwio/nimble/velox/FlushPolicy.h"
+#include "folly/container/F14Map.h"
+#include "folly/container/F14Set.h"
+
+#include <set>
+#include "velox/common/base/SpillConfig.h"
+#include "velox/type/Type.h"
+
+// Options used by Velox writer that affect the output file format
+
+namespace facebook::nimble {
+
+namespace detail {
+std::unordered_map<std::string, std::string> defaultMetadata();
+}
+
+// NOTE: the object could be large when encodingOverrides are
+// supplied. It's strongly advised to move instead of copying
+// it.
+struct VeloxWriterOptions {
+  // Property bag for storing user metadata in the file.
+  std::unordered_map<std::string, std::string> metadata =
+      detail::defaultMetadata();
+
+  // Enable column statistics collection. When false, the writer skips
+  // collecting per-column statistics, reducing write CPU cost.
+  bool enableStatsCollection{true};
+
+  // Enable vectorized stats for applicable schema shapes.
+  bool enableVectorizedStats{true};
+
+  // When true, chunk-level position index is built for all streams,
+  // enabling O(1) chunk-level seeking within stripes. Independent of
+  // the cluster index (clusterIndexConfig). When clusterIndexConfig is set,
+  // chunk index is always enabled regardless of this flag.
+  bool enableChunkIndex{false};
+
+  // Skip writing chunk index for a stripe group if the average number
+  // of chunks per stream is below this threshold. 0 disables chunk index
+  // skipping.
+  float chunkIndexMinAvgChunks{2};
+
+  /// If set, the cluster index on the specified columns will be built during
+  /// writing. The index stores the per-chunk min and max key for each stripe.
+  std::optional<ClusterIndexConfig> clusterIndexConfig;
+
+  /// Hash index configurations. Each config builds an independent hash-based
+  /// point lookup index on the specified columns. Unlike cluster index, hash
+  /// index does not require sorted data.
+  std::vector<HashIndexConfig> hashIndexConfigs;
+
+  /// Sorted index configurations. Each config builds an independent sorted
+  /// key stream index supporting both point lookups and range scans on
+  /// unsorted data.
+  std::vector<SortedIndexConfig> sortedIndexConfigs;
+
+  // Columns that should be encoded as flat maps. Maps column name to a set
+  /// of predefined key strings. When the set is empty, the column is
+  /// treated as a flat map with dynamic key discovery. When non-empty, keys
+  /// are predefined in sorted order to ensure all writers produce
+  /// identical schemas regardless of data arrival order. Unknown keys not in
+  /// the set will cause an error during writing.
+  folly::F14FastMap<std::string, std::set<std::string>> flatMapColumns;
+
+  // When true, the writer skips encoding flat map in-map boolean streams that
+  // are all-true (every row has the key) or all-false (no row has the key).
+  // The reader infers the in-map state from value stream presence: all-true
+  // keys have value streams, all-false keys do not.
+  //
+  // NOTE: old readers that don't understand missing in-map streams will
+  // misinterpret data. Keep this false until the new reader is fully rolled
+  // out, then default to true and eventually remove the option.
+  bool skipConstantFlatMapInMapStreams{false};
+
+  // Columns that should be encoded as dictionary arrays
+  // NOTE: For each column, ALL the arrays inside this column will be encoded
+  // using dictionary arrays. In the future we'll have finer control on
+  // individual arrays within a column.
+  folly::F14FastSet<std::string> dictionaryArrayColumns;
+
+  // Columns that should be encoded as dictionary map
+  // NOTE: For each column, ALL the maps inside this column will be encoded
+  // using dictionary maps.
+  folly::F14FastSet<std::string> deduplicatedMapColumns;
+
+  // The metric logger would come populated with access descriptor information,
+  // application generated query id or specific sampling configs.
+  std::shared_ptr<MetricsLogger> metricsLogger;
+
+  // Optional feature reordering config.
+  // The key for this config is a (top-level) flat map column ordinal and
+  // the value is an ordered collection of feature ids. When provided, the
+  // writer will make sure that flat map features are grouped together and
+  // ordered based on this config.
+  std::optional<std::vector<std::tuple<size_t, std::vector<int64_t>>>>
+      featureReordering;
+
+  // Optional captured encoding layout tree.
+  // Encoding layout tree is overlayed on the writer tree and the captured
+  // encodings are attempted to be used first, before resolving to perform an
+  // encoding selection.
+  // Captured encodings can be used to speed up writes (as no encoding selection
+  // is needed at runtime) and cal also provide better selected encodings, based
+  // on history data.
+  std::optional<EncodingLayoutTree> encodingLayoutTree;
+
+  // Compression settings to be used when encoding and compressing data streams
+  CompressionOptions compressionOptions;
+
+  // Block size for BlockBitPacking encoding.
+  uint16_t blockBitPackingBlockSize{kBlockBitPackingBlockSize};
+
+  // In low-memory mode, the writer is trying to perform smaller (and more
+  // precise) buffer allocations. This means that overall, the writer will
+  // consume less memory, but will come with an additional cost, of more
+  // reallocations and extra data copy.
+  // TODO: This options should be removed and integrated into the
+  // inputGrowthPolicyFactory option (e.g. allow the caller to set an
+  // ExactGrowthPolicy, as defined here: dwio/nimble/velox/BufferGrowthPolicy.h)
+  bool lowMemoryMode{false};
+
+  // If present, metadata sections above this threshold size will be compressed.
+  std::optional<uint32_t> metadataCompressionThreshold;
+
+  // When flushing data streams into chunks, streams with raw data size smaller
+  // than this threshold will not be flushed.
+  // Note: this threshold is ignored when it is time to flush a stripe.
+  uint64_t minStreamChunkRawSize{512 << 10};
+
+  // When flushing data streams into chunks, streams with raw data size larger
+  // than this threshold will be broken down into multiple smaller chunks. Each
+  // chunk will be at most this size.
+  uint64_t maxStreamChunkRawSize{20 << 20};
+
+  // Used in place of maxStreamChunkRawSize for tables with large schemas.
+  uint64_t wideSchemaMaxStreamChunkRawSize{2 << 20};
+
+  // When the number of schema nodes exceeds this threshold we use
+  // wideSchemaMaxStreamChunkRawSize in place of maxStreamChunkRawSize.
+  size_t largeSchemaThreshold{500};
+
+  // Number of streams to try chunking between memory pressure evaluations.
+  // Note: this is ignored when it is time to flush a stripe.
+  size_t chunkedStreamBatchSize{1024};
+
+  // The factory function that produces the root encoding selection policy.
+  // Encoding selection policy is the way to balance the tradeoffs of
+  // different performance factors (at both read and write times). Heuristics
+  // based, ML based or specialized policies can be specified.
+  EncodingSelectionPolicyFactory encodingSelectionPolicyFactory =
+      [encodingFactory = ManualEncodingSelectionPolicyFactory{}](
+          DataType dataType) -> std::unique_ptr<EncodingSelectionPolicyBase> {
+    return encodingFactory.createPolicy(dataType);
+  };
+
+  // Provides policy that controls stripe sizes and memory footprint.
+  std::function<std::unique_ptr<FlushPolicy>()> flushPolicyFactory = []() {
+    // Buffering 256MB data before encoding stripes.
+    return std::make_unique<StripeRawSizeFlushPolicy>(256 << 20);
+  };
+
+  // When the writer needs to buffer data, and internal buffers don't have
+  // enough capacity, the writer is using this policy to claculate the the new
+  // capacity for the vuffers.
+  std::function<std::unique_ptr<InputBufferGrowthPolicy>()>
+      inputGrowthPolicyFactory =
+          []() -> std::unique_ptr<InputBufferGrowthPolicy> {
+    return DefaultInputBufferGrowthPolicy::withDefaultRanges();
+  };
+
+  // When per-stream string buffers are enabled (disableSharedStringBuffers),
+  // this policy controls how the string buffer vectors grow.
+  std::function<std::unique_ptr<InputBufferGrowthPolicy>()>
+      stringBufferGrowthPolicyFactory =
+          []() -> std::unique_ptr<InputBufferGrowthPolicy> {
+    return DefaultInputBufferGrowthPolicy::withStringBufferRanges();
+  };
+
+  std::function<std::unique_ptr<velox::memory::MemoryReclaimer>()>
+      reclaimerFactory = []() { return nullptr; };
+
+  const velox::common::SpillConfig* spillConfig{nullptr};
+
+  // If provided, internal encoding operations will happen in parallel using
+  // the specified executor.
+  //
+  // The KeepAlive wrapper ensures that the executor object will be kept alive
+  // (allocated), and that the pool will be open for receiving new tasks. A
+  // shared_ptr would only guarantee that the object is still allocated, but not
+  // necessarily open for new task (e.g. it could have been .join()'ed through a
+  // different reference). Because of that, many libraries only provide
+  // KeepAlive references to executors, not shared_ptr, so taking a KeepAlive
+  // also makes it more convenient to clients.
+  //
+  // As a result, if a KeepAlive is still being held, clients trying to destruct
+  // the last reference of a shared_ptr to that executor will block until all
+  // KeepAlive references are destructed.
+  folly::Executor::KeepAlive<> encodingExecutor;
+
+  // When maxEncodeParallelism > 0 and encodingExecutor is set,
+  // FieldWriter::write() operations will be parallelized using coroutines
+  // scheduled on encodingExecutor.
+  uint32_t maxEncodeParallelism{0};
+  uint32_t minStreamsPerEncodeUnit{1};
+
+  bool enableChunking{true};
+
+  // This callback will be visited on access to getDecodedVector in order to
+  // monitor usage of decoded vectors vs. data that is passed-through in the
+  // writer. Default function is no-op since its used for tests only.
+  std::function<void(void)> vectorDecoderVisitor{[]() {}};
+
+  // Whether writer should ignore the top level nulls in the input.
+  bool ignoreTopLevelNulls{false};
+
+  bool enableStreamDeduplication{true};
+
+  // When true, string fields use per-field buffers instead of a shared buffer.
+  // This enables incremental memory reclamation during chunking.
+  bool disableSharedStringBuffers{false};
+
+  // When true, enables consistency check between fileRawSize (accumulated via
+  // RawSizeUtils) and the root column statistics during file close.
+  // This is used to validate that column statistics accurately track raw sizes,
+  // with the goal of eventually replacing RawSizeUtils accumulation with column
+  // statistics for non-deduplicated columns.
+  bool enableStatsConsistencyCheck{true};
+};
+
+} // namespace facebook::nimble

@@ -1,0 +1,800 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#pragma once
+
+#include <span>
+
+#include "dwio/nimble/common/Buffer.h"
+#include "dwio/nimble/common/FixedBitArray.h"
+#include "dwio/nimble/common/Vector.h"
+#include "dwio/nimble/encodings/DictionaryEncoding.h"
+#include "dwio/nimble/encodings/FixedBitWidthEncoding.h"
+#include "dwio/nimble/encodings/TrivialEncoding.h"
+#include "dwio/nimble/encodings/common/BufferedEncoding.h"
+#include "dwio/nimble/encodings/common/Encoding.h"
+#include "dwio/nimble/encodings/common/EncodingFactory.h"
+#include "dwio/nimble/encodings/common/EncodingPrimitives.h"
+#include "dwio/nimble/encodings/common/EncodingType.h"
+#include "dwio/nimble/encodings/selection/EncodingIdentifier.h"
+#include "dwio/nimble/encodings/selection/EncodingSelection.h"
+#include "velox/common/base/SimdUtil.h"
+
+// Holds data in RLE format. Consecutive equal values are collapsed into runs:
+//
+//   input:       A A A B B C
+//   run lengths: 3 2 1
+//   run values:  A B C
+//
+// Run lengths and run values are encoded as nested streams. This makes RLE a
+// good fit for sorted or clustered data where long repeated runs reduce the
+// number of values that need to be encoded.
+//
+// Note: we might want to recursively use the encoding factory to encode the
+// run values. This recursive use can lead to great compression, but also
+// tends to slow things down, particularly write speed.
+
+namespace facebook::nimble {
+
+namespace rle {
+
+template <typename T>
+void computeRuns(
+    std::span<const T> data,
+    Vector<uint32_t>* runLengths,
+    Vector<T>* runValues) {
+  static_assert(!std::is_floating_point_v<T>);
+  if (data.empty()) {
+    return;
+  }
+  uint32_t runLength = 1;
+  T last = data[0];
+  for (int i = 1; i < data.size(); ++i) {
+    if (data[i] == last) {
+      ++runLength;
+    } else {
+      runLengths->push_back(runLength);
+      runValues->push_back(last);
+      last = data[i];
+      runLength = 1;
+    }
+  }
+  runLengths->push_back(runLength);
+  runValues->push_back(last);
+}
+
+} // namespace rle
+
+namespace internal {
+
+// Base case covers the datatype-independent functionality. We use the CRTP
+// to avoid having to use virtual functions (namely on
+// RLEEncodingBase::RunValue).
+// Data layout is:
+//   EncodingPrefix::kFixedPrefixSize bytes: standard Encoding data
+//   4 bytes: runs size
+//   X bytes: runs encoding bytes
+template <typename T, typename RLEEncoding>
+class RLEEncodingBase
+    : public TypedEncoding<T, typename TypeTraits<T>::physicalType> {
+ public:
+  using cppDataType = T;
+  using physicalType = typename TypeTraits<T>::physicalType;
+
+  RLEEncodingBase(
+      velox::memory::MemoryPool& pool,
+      std::string_view data,
+      std::function<void*(uint32_t)> stringBufferFactory,
+      const Encoding::Options& options = {})
+      : TypedEncoding<T, physicalType>(pool, data, options),
+        materializedRunLengths_{EncodingFactory(options).create(
+            pool,
+            {data.data() + this->dataOffset() + 4,
+             *reinterpret_cast<const uint32_t*>(
+                 data.data() + this->dataOffset())},
+            stringBufferFactory)} {}
+
+  void reset() override {
+    materializedRunLengths_.reset();
+    derived().resetValues();
+    copiesRemaining_ = 0;
+  }
+
+  void skip(uint32_t rowCount) override {
+    uint32_t rowsLeft = rowCount;
+    while (rowsLeft > 0) {
+      if (rowsLeft <= copiesRemaining_) {
+        copiesRemaining_ -= rowsLeft;
+        return;
+      }
+      rowsLeft -= copiesRemaining_;
+      advanceRun();
+    }
+  }
+
+  void materialize(uint32_t rowCount, void* buffer) override {
+    uint32_t rowsLeft = rowCount;
+    physicalType* output = static_cast<physicalType*>(buffer);
+    while (rowsLeft > 0) {
+      if (copiesRemaining_ == 0) {
+        advanceRun();
+      }
+      if (rowsLeft < copiesRemaining_) {
+        velox::simd::simdFill(output, currentValue_, rowsLeft);
+        copiesRemaining_ -= rowsLeft;
+        return;
+      }
+      velox::simd::simdFill(output, currentValue_, copiesRemaining_);
+      output += copiesRemaining_;
+      rowsLeft -= copiesRemaining_;
+      copiesRemaining_ = 0;
+    }
+  }
+
+  template <typename DecoderVisitor>
+  void readWithVisitor(DecoderVisitor& visitor, ReadWithVisitorParams& params) {
+    detail::readWithVisitorSlow(
+        visitor,
+        params,
+        [&](auto toSkip) { skip(toSkip); },
+        [&] {
+          if (copiesRemaining_ == 0) {
+            advanceRun();
+          }
+          --copiesRemaining_;
+          return currentValue_;
+        });
+  }
+
+  static std::string_view encode(
+      EncodingSelection<physicalType>& selection,
+      std::span<const physicalType> values,
+      Buffer& buffer,
+      const Encoding::Options& options = {}) {
+    const bool useVarint = options.useVarintRowCount;
+    const uint32_t valueCount = values.size();
+    Vector<uint32_t> runLengths(&buffer.getMemoryPool());
+    Vector<physicalType> runValues(&buffer.getMemoryPool());
+    rle::computeRuns(values, &runLengths, &runValues);
+
+    Buffer tempBuffer{buffer.getMemoryPool()};
+    std::string_view serializedRunLengths =
+        selection.template encodeNested<uint32_t>(
+            EncodingIdentifiers::RunLength::RunLengths,
+            runLengths,
+            tempBuffer,
+            options);
+
+    std::string_view serializedRunValues =
+        getSerializedRunValues(selection, runValues, tempBuffer, options);
+
+    const uint32_t encodingSize =
+        Encoding::serializePrefixSize(valueCount, useVarint) + 4 +
+        serializedRunLengths.size() + serializedRunValues.size();
+    char* reserved = buffer.reserve(encodingSize);
+    char* pos = reserved;
+    Encoding::serializePrefix(
+        EncodingType::RLE, TypeTraits<T>::dataType, valueCount, useVarint, pos);
+    encoding::writeString(serializedRunLengths, pos);
+    encoding::writeBytes(serializedRunValues, pos);
+    NIMBLE_DCHECK_EQ(pos - reserved, encodingSize, "Encoding size mismatch.");
+    return {reserved, encodingSize};
+  }
+
+  const char* getValuesStart() const {
+    return this->data_.data() + this->dataOffset() + 4 +
+        *reinterpret_cast<const uint32_t*>(
+               this->data_.data() + this->dataOffset());
+  }
+
+  RLEEncoding& derived() {
+    return *static_cast<RLEEncoding*>(this);
+  }
+  physicalType nextValue() {
+    return derived().nextValue();
+  }
+
+  void advanceRunLength() {
+    copiesRemaining_ = materializedRunLengths_.nextValue();
+  }
+
+  void advanceRunValue() {
+    currentValue_ = nextValue();
+  }
+
+  // Advances to the next run by loading both the run length and value.
+  void advanceRun() {
+    advanceRunLength();
+    advanceRunValue();
+  }
+
+  static std::string_view getSerializedRunValues(
+      EncodingSelection<physicalType>& selection,
+      const Vector<physicalType>& runValues,
+      Buffer& buffer,
+      const Encoding::Options& options = {}) {
+    return RLEEncoding::getSerializedRunValues(
+        selection, runValues, buffer, options);
+  }
+
+  uint32_t copiesRemaining_ = 0;
+  physicalType currentValue_;
+  detail::BufferedEncoding<uint32_t, 32> materializedRunLengths_;
+};
+
+} // namespace internal
+
+// Handles the numeric and string cases. Bools are templated below.
+// Data layout is:
+// RLEEncodingBase bytes
+// 4 * sizeof(physicalType) bytes: run values
+template <typename T>
+class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
+  using physicalType = typename TypeTraits<T>::physicalType;
+
+ public:
+  explicit RLEEncoding(
+      velox::memory::MemoryPool& pool,
+      std::string_view data,
+      const std::function<void*(uint32_t)>& stringBufferFactory,
+      const Encoding::Options& options = {});
+
+  ~RLEEncoding() override {
+    this->releaseBuffer(indicesBuffer_);
+  }
+
+  RLEEncoding(const RLEEncoding&) = delete;
+  RLEEncoding& operator=(const RLEEncoding&) = delete;
+  RLEEncoding(RLEEncoding&&) = delete;
+  RLEEncoding& operator=(RLEEncoding&&) = delete;
+
+  void reset() final;
+
+  void skip(uint32_t rowCount) final;
+
+  void materialize(uint32_t rowCount, void* buffer) final;
+
+  physicalType nextValue();
+
+  uint32_t nextIndex();
+
+  void resetValues();
+
+  static std::string_view getSerializedRunValues(
+      EncodingSelection<physicalType>& selection,
+      const Vector<physicalType>& runValues,
+      Buffer& buffer,
+      const Encoding::Options& options = {}) {
+    return selection.template encodeNested<physicalType>(
+        EncodingIdentifiers::RunLength::RunValues, runValues, buffer, options);
+  }
+
+  template <typename DecoderVisitor>
+  void readWithVisitor(DecoderVisitor& visitor, ReadWithVisitorParams& params);
+
+  template <bool kScatter, typename Visitor>
+  void bulkScan(
+      Visitor& visitor,
+      vector_size_t currentRow,
+      const vector_size_t* selectedRows,
+      vector_size_t numSelected,
+      const vector_size_t* scatterRows);
+
+  /// RLE wraps an inner Dictionary encoding. The dictionary is identical
+  /// to the inner encoding's dictionary.
+  bool dictionaryEnabled() const override {
+    return dictValues_ != nullptr;
+  }
+
+  uint32_t dictionarySize() const override {
+    NIMBLE_CHECK_NOT_NULL(dictValues_);
+    return dictValues_->dictionarySize();
+  }
+
+  const void* dictionaryEntry(uint32_t index) const override {
+    NIMBLE_CHECK_NOT_NULL(dictValues_);
+    return static_cast<const physicalType*>(dictionaryEntries()) + index;
+  }
+
+  const void* dictionaryEntries() const override {
+    NIMBLE_CHECK_NOT_NULL(dictValues_);
+    return dictValues_->dictionaryEntries();
+  }
+
+  /// Materializes composed dictionary indices for rowCount dense non-null rows.
+  /// For each RLE run, looks up the run value's dictionary index via the
+  /// value→index map, then fills the buffer with that index repeated for
+  /// the run length.
+  void materializeIndices(uint32_t rowCount, uint32_t* buffer) override {
+    NIMBLE_CHECK_NOT_NULL(dictValues_);
+    NIMBLE_CHECK_NULL(values_);
+    uint32_t rowsLeft = rowCount;
+    uint32_t numOutputRows = 0;
+    uint32_t runIndex = 0;
+    while (rowsLeft > 0) {
+      if (this->copiesRemaining_ == 0) {
+        advanceRunLength();
+        runIndex = advanceRunIndex();
+      }
+      const auto numRows = std::min(rowsLeft, this->copiesRemaining_);
+      velox::simd::simdFill(buffer + numOutputRows, runIndex, numRows);
+      numOutputRows += numRows;
+      rowsLeft -= numRows;
+      this->copiesRemaining_ -= numRows;
+    }
+  }
+
+  /// Reads dictionary indices through an RLE wrapper using the standard
+  /// materializeIndices + dense/sparse helper pattern.
+  template <typename IndicesVisitor>
+  void readIndicesWithVisitor(
+      IndicesVisitor& visitor,
+      ReadWithVisitorParams& params) {
+    NIMBLE_CHECK(
+        this->dictionaryEnabled(),
+        "readIndicesWithVisitor requires dictionary-enabled inner encoding");
+    NIMBLE_CHECK(
+        !IndicesVisitor::kHasFilter && !IndicesVisitor::kHasHook,
+        "readIndicesWithVisitor should only be invoked in dictionary fast path");
+    const auto numReadRows =
+        visitor.rowAt(visitor.numRows() - 1) - params.numScanned + 1;
+    auto* rawNulls = visitor.reader().rawNullsInReadRange();
+    const auto numNonNulls = rawNulls != nullptr
+        ? velox::bits::countNonNulls(
+              rawNulls, params.numScanned, params.numScanned + numReadRows)
+        : numReadRows;
+
+    if (IndicesVisitor::dense) {
+      NIMBLE_CHECK_EQ(
+          visitor.rowAt(visitor.numRows() - 1),
+          visitor.rowAt(0) + visitor.numRows() - 1,
+          "Dense visitor must have contiguous rows");
+      detail::readDenseMaterializedIndices(
+          *this,
+          visitor,
+          rawNulls,
+          params.numScanned,
+          numReadRows,
+          numNonNulls);
+      return;
+    }
+
+    auto* rawIndices = ensureIndicesBuffer(numNonNulls);
+    detail::readSparseMaterializedIndices(
+        *this,
+        visitor,
+        params.numScanned,
+        params.prepareResultNulls,
+        rawNulls,
+        numReadRows,
+        numNonNulls,
+        rawIndices);
+  }
+
+  static uint64_t estimateSize(
+      uint64_t /*rowCount*/,
+      const Statistics<physicalType>& statistics,
+      bool fixedByteWidth) {
+    // Estimate the two nested streams produced by RLE:
+    //
+    //   run lengths: one length per consecutive run, estimated as
+    //     FixedBitWidth<uint32_t> over [minRepeat, maxRepeat].
+    //   run values: one value per consecutive run. Numeric values are
+    //     estimated as FixedBitWidth over the original value range. String
+    //     values are estimated as Dictionary over the run values.
+    const uint64_t runCount = statistics.consecutiveRepeatCount();
+    // Run lengths are encoded as a FixedBitWidth child.
+    const uint64_t runLengthsEncodingSize =
+        FixedBitWidthEncoding<uint32_t>::estimateSize(
+            runCount,
+            statistics.minRepeat(),
+            statistics.maxRepeat(),
+            fixedByteWidth);
+
+    uint64_t runValuesEncodingSize{0};
+    if constexpr (isStringType<physicalType>()) {
+      // String run values often repeat across non-adjacent runs, so estimate
+      // them as Dictionary: unique strings in the alphabet plus one index per
+      // run.
+      runValuesEncodingSize =
+          DictionaryEncoding<std::string_view>::estimateSize(
+              runCount, statistics, fixedByteWidth);
+    } else {
+      // Run values are encoded as a FixedBitWidth child.
+      runValuesEncodingSize = FixedBitWidthEncoding<physicalType>::estimateSize(
+          runCount, statistics, fixedByteWidth);
+    }
+    const uint64_t outerEncodingSize =
+        EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
+    return outerEncodingSize + runValuesEncodingSize + runLengthsEncodingSize;
+  }
+
+ private:
+  using internal::RLEEncodingBase<T, RLEEncoding<T>>::advanceRunLength;
+
+  void advanceRunValue();
+
+  uint32_t advanceRunIndex() {
+    return dictValues_->nextIndex();
+  }
+
+  template <bool kDense>
+  vector_size_t findNumInRun(
+      const vector_size_t* rows,
+      vector_size_t rowIndex,
+      vector_size_t numRows,
+      vector_size_t currentRow) const;
+
+  uint32_t* ensureIndicesBuffer(uint32_t numElements) {
+    const auto bytes = numElements * sizeof(uint32_t);
+    if (indicesBuffer_ == nullptr || indicesBuffer_->capacity() < bytes) {
+      indicesBuffer_ = this->getBuffer(bytes);
+    }
+    return indicesBuffer_->asMutable<uint32_t>();
+  }
+
+  // Exactly one of values_ or dictValues_ is active. When the inner
+  // encoding is dictionary-enabled, dictValues_ loads indices in pages
+  // and reconstructs values from the alphabet. Otherwise values_ loads
+  // values directly via materialize().
+  std::unique_ptr<detail::BufferedEncoding<physicalType, 128>> values_;
+  std::unique_ptr<detail::BufferedDictEncoding<physicalType, 128>> dictValues_;
+  const physicalType* alphabet_{nullptr};
+  velox::BufferPtr indicesBuffer_;
+};
+
+// For the bool case we know the values will alternate between true
+// and false, so in addition to the run lengths we need only store
+// whether the first value is true or false.
+// RLEEncodingBase bytes
+// 1 byte: whether first row is true
+template <>
+class RLEEncoding<bool> final
+    : public internal::RLEEncodingBase<bool, RLEEncoding<bool>> {
+ public:
+  RLEEncoding(
+      velox::memory::MemoryPool& pool,
+      std::string_view data,
+      std::function<void*(uint32_t)> stringBufferFactory,
+      const Encoding::Options& options = {});
+
+  bool nextValue();
+  void resetValues();
+  static std::string_view getSerializedRunValues(
+      EncodingSelection<bool>& /* selection */,
+      const Vector<bool>& runValues,
+      Buffer& buffer,
+      const Encoding::Options& /* options */ = {}) {
+    char* reserved = buffer.reserve(sizeof(char));
+    *reserved = runValues[0];
+    return {reserved, 1};
+  }
+
+  void materializeBoolsAsBits(uint32_t rowCount, uint64_t* buffer, int begin)
+      final;
+
+  static uint64_t estimateSize(
+      uint64_t /*rowCount*/,
+      const Statistics<bool>& statistics,
+      bool fixedByteWidth) {
+    // Assumptions:
+    // Run lengths are stored using bit-packing (with bit width
+    // needed to store max repetition count).
+    const uint64_t runCount = statistics.consecutiveRepeatCount();
+    const uint64_t initialValueSize = sizeof(bool);
+    // Run lengths are encoded as a FixedBitWidth child.
+    const uint64_t runLengthsEncodingSize =
+        FixedBitWidthEncoding<uint32_t>::estimateSize(
+            runCount,
+            statistics.minRepeat(),
+            statistics.maxRepeat(),
+            fixedByteWidth);
+    const uint64_t outerEncodingSize =
+        EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
+    return outerEncodingSize + initialValueSize + runLengthsEncodingSize;
+  }
+
+ private:
+  bool initialValue_;
+  bool value_;
+};
+
+//
+// End of class declaration. Implementations follow.
+//
+
+template <typename T>
+RLEEncoding<T>::RLEEncoding(
+    velox::memory::MemoryPool& pool,
+    std::string_view data,
+    const std::function<void*(uint32_t)>& stringBufferFactory,
+    const Encoding::Options& options)
+    : internal::RLEEncodingBase<T, RLEEncoding<T>>(
+          pool,
+          data,
+          stringBufferFactory,
+          options) {
+  auto valuesView = std::string_view{
+      internal::RLEEncodingBase<T, RLEEncoding<T>>::getValuesStart(),
+      static_cast<size_t>(
+          data.end() -
+          internal::RLEEncodingBase<T, RLEEncoding<T>>::getValuesStart())};
+  auto valuesEncoding =
+      EncodingFactory(options).create(pool, valuesView, stringBufferFactory);
+  if (options.preserveDictionaryEncoding &&
+      valuesEncoding->dictionaryEnabled()) {
+    dictValues_ =
+        std::make_unique<detail::BufferedDictEncoding<physicalType, 128>>(
+            std::move(valuesEncoding));
+    alphabet_ =
+        static_cast<const physicalType*>(dictValues_->dictionaryEntries());
+  } else {
+    values_ = std::make_unique<detail::BufferedEncoding<physicalType, 128>>(
+        std::move(valuesEncoding));
+  }
+  this->reset();
+}
+
+// Advances to the next run value in flat (non-dict) mode by setting
+// currentValue_ from the values encoding. In dict mode,
+// advanceRunIndex() is used instead.
+template <typename T>
+void RLEEncoding<T>::advanceRunValue() {
+  if constexpr (isStringType<physicalType>()) {
+    NIMBLE_CHECK_NULL(dictValues_);
+    NIMBLE_CHECK_NOT_NULL(values_);
+  } else {
+    NIMBLE_DCHECK_NULL(dictValues_);
+    NIMBLE_DCHECK_NOT_NULL(values_);
+  }
+  this->currentValue_ = values_->nextValue();
+}
+
+template <typename T>
+void RLEEncoding<T>::reset() {
+  // Delegate to base — copiesRemaining_ starts at 0. The first call to
+  // materialize/readWithVisitor/bulkScan/materializeIndices will load
+  // the first run on demand.
+  internal::RLEEncodingBase<T, RLEEncoding<T>>::reset();
+}
+
+template <typename T>
+void RLEEncoding<T>::skip(uint32_t rowCount) {
+  uint32_t rowsLeft = rowCount;
+  while (rowsLeft > 0) {
+    if (rowsLeft <= this->copiesRemaining_) {
+      this->copiesRemaining_ -= rowsLeft;
+      return;
+    }
+    rowsLeft -= this->copiesRemaining_;
+    advanceRunLength();
+    if (dictValues_ != nullptr) {
+      advanceRunIndex();
+    } else {
+      advanceRunValue();
+    }
+  }
+}
+
+template <typename T>
+void RLEEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
+  uint32_t rowsLeft = rowCount;
+  auto* output = static_cast<physicalType*>(buffer);
+  while (rowsLeft > 0) {
+    if (this->copiesRemaining_ == 0) {
+      this->advanceRun();
+    }
+    if (rowsLeft < this->copiesRemaining_) {
+      velox::simd::simdFill(output, this->currentValue_, rowsLeft);
+      this->copiesRemaining_ -= rowsLeft;
+      return;
+    }
+    velox::simd::simdFill(output, this->currentValue_, this->copiesRemaining_);
+    output += this->copiesRemaining_;
+    rowsLeft -= this->copiesRemaining_;
+    this->copiesRemaining_ = 0;
+  }
+}
+
+template <typename T>
+typename RLEEncoding<T>::physicalType RLEEncoding<T>::nextValue() {
+  if constexpr (isStringType<physicalType>()) {
+    NIMBLE_CHECK_NOT_NULL(values_);
+    NIMBLE_CHECK_NULL(dictValues_);
+  } else {
+    NIMBLE_DCHECK_NOT_NULL(values_);
+    NIMBLE_DCHECK_NULL(dictValues_);
+  }
+  return values_->nextValue();
+}
+
+template <typename T>
+uint32_t RLEEncoding<T>::nextIndex() {
+  if constexpr (isStringType<physicalType>()) {
+    NIMBLE_CHECK_NOT_NULL(dictValues_);
+    NIMBLE_CHECK_NULL(values_);
+  } else {
+    NIMBLE_DCHECK_NOT_NULL(dictValues_);
+    NIMBLE_DCHECK_NULL(values_);
+  }
+  return dictValues_->nextIndex();
+}
+
+template <typename T>
+void RLEEncoding<T>::resetValues() {
+  if (dictValues_ != nullptr) {
+    if constexpr (isStringType<physicalType>()) {
+      NIMBLE_CHECK_NULL(values_);
+    } else {
+      NIMBLE_DCHECK_NULL(values_);
+    }
+    dictValues_->reset();
+  } else {
+    if constexpr (isStringType<physicalType>()) {
+      NIMBLE_CHECK_NOT_NULL(values_);
+    } else {
+      NIMBLE_DCHECK_NOT_NULL(values_);
+    }
+    values_->reset();
+  }
+}
+
+template <typename T>
+template <bool kDense>
+vector_size_t RLEEncoding<T>::findNumInRun(
+    const vector_size_t* rows,
+    vector_size_t rowIndex,
+    vector_size_t numRows,
+    vector_size_t currentRow) const {
+  if constexpr (kDense) {
+    return std::min<vector_size_t>(this->copiesRemaining_, numRows - rowIndex);
+  }
+  if (rows[rowIndex] - currentRow >= this->copiesRemaining_) {
+    // Skip this run.
+    return 0;
+  }
+  if (rows[numRows - 1] - currentRow < this->copiesRemaining_) {
+    return numRows - rowIndex;
+  }
+  auto* begin = rows + rowIndex;
+  auto* end = begin +
+      std::min<vector_size_t>(this->copiesRemaining_, numRows - rowIndex);
+  auto endOfRun = currentRow + this->copiesRemaining_;
+  auto* it = std::lower_bound(begin, end, endOfRun);
+  NIMBLE_DCHECK(it > begin);
+  return it - begin;
+}
+
+template <typename T>
+template <bool kScatter, typename V>
+void RLEEncoding<T>::bulkScan(
+    V& visitor,
+    vector_size_t currentRow,
+    const vector_size_t* selectedRows,
+    vector_size_t numSelected,
+    const vector_size_t* scatterRows) {
+  if constexpr (isStringType<physicalType>()) {
+    NIMBLE_CHECK_NULL(
+        dictValues_,
+        "bulkScan should not be called in dictionary mode for string types");
+  } else {
+    NIMBLE_DCHECK_NULL(dictValues_);
+  }
+  using DataType = typename V::DataType;
+  using ValueType = detail::ValueType<DataType>;
+  constexpr bool kScatterValues = kScatter && !V::kHasFilter && !V::kHasHook;
+  auto* values = detail::mutableValues<ValueType>(
+      visitor, visitor.numRows() - visitor.rowIndex());
+  auto* filterHits = V::kHasFilter ? visitor.outputRows(numSelected) : nullptr;
+  auto* rows = kScatter ? scatterRows : selectedRows;
+  vector_size_t numValues = 0;
+  vector_size_t numHits = 0;
+  vector_size_t selectedRowIndex = 0;
+  for (;;) {
+    if (this->copiesRemaining_ == 0) {
+      advanceRunLength();
+      advanceRunValue();
+    }
+    const auto numInRun = findNumInRun<V::dense>(
+        selectedRows, selectedRowIndex, numSelected, currentRow);
+    if (numInRun > 0) {
+      auto value = detail::castFromPhysicalType<DataType>(this->currentValue_);
+      bool pass = true;
+      if constexpr (V::kHasFilter) {
+        pass = velox::common::applyFilter(visitor.filter(), value);
+        if (pass) {
+          auto* begin = rows + selectedRowIndex;
+          std::copy(begin, begin + numInRun, filterHits + numHits);
+          numHits += numInRun;
+        }
+      }
+      if (!V::kFilterOnly && pass) {
+        vector_size_t numRows;
+        if constexpr (kScatterValues) {
+          auto end = selectedRowIndex + numInRun;
+          if (FOLLY_UNLIKELY(end == numSelected)) {
+            numRows = visitor.numRows() - visitor.rowIndex();
+          } else {
+            numRows = scatterRows[end] - visitor.rowIndex();
+          }
+          visitor.addRowIndex(numRows);
+        } else {
+          numRows = numInRun;
+        }
+        auto* begin = values + numValues;
+        velox::simd::simdFill(
+            begin,
+            detail::dataToValue(visitor, value),
+            static_cast<uint32_t>(numRows));
+        numValues += numRows;
+      }
+      auto endRow = selectedRows[selectedRowIndex + numInRun - 1];
+      auto consumed = endRow - currentRow + 1;
+      consumed = std::min<vector_size_t>(consumed, this->copiesRemaining_);
+      this->copiesRemaining_ -= consumed;
+      currentRow += consumed;
+      selectedRowIndex += numInRun;
+    }
+    if (FOLLY_UNLIKELY(selectedRowIndex == numSelected)) {
+      break;
+    }
+    currentRow += this->copiesRemaining_;
+    this->copiesRemaining_ = 0;
+  }
+  if constexpr (kScatterValues) {
+    NIMBLE_DCHECK_EQ(visitor.rowIndex(), visitor.numRows(), "");
+  } else {
+    visitor.setRowIndex(visitor.numRows());
+  }
+  if constexpr (V::kHasHook) {
+    NIMBLE_DCHECK_EQ(numValues, numSelected, "");
+    visitor.hook().addValues(scatterRows, values, numSelected);
+  } else {
+    visitor.addNumValues(V::kFilterOnly ? numHits : numValues);
+  }
+}
+
+template <typename T>
+template <typename V>
+void RLEEncoding<T>::readWithVisitor(
+    V& visitor,
+    ReadWithVisitorParams& params) {
+  if constexpr (isStringType<physicalType>()) {
+    NIMBLE_CHECK_NULL(
+        dictValues_,
+        "readWithVisitor should not be called in dictionary mode for string types");
+  } else {
+    NIMBLE_DCHECK_NULL(dictValues_);
+  }
+  auto* nulls = visitor.reader().rawNullsInReadRange();
+  if (velox::dwio::common::useFastPath(visitor, nulls)) {
+    detail::readWithVisitorFast(*this, visitor, params, nulls);
+  } else {
+    detail::readWithVisitorSlow(
+        visitor,
+        params,
+        [&](auto toSkip) { this->skip(toSkip); },
+        [&] {
+          if (this->copiesRemaining_ == 0) {
+            advanceRunLength();
+            advanceRunValue();
+          }
+          --this->copiesRemaining_;
+          return this->currentValue_;
+        });
+  }
+}
+
+} // namespace facebook::nimble

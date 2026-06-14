@@ -1,0 +1,2454 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "dwio/nimble/velox/selective/SelectiveNimbleReader.h"
+
+#include "dwio/nimble/common/tests/NimbleFileWriter.h"
+#include "dwio/nimble/velox/EncodingLayoutTree.h"
+#include "dwio/nimble/velox/FlushPolicy.h"
+#include "dwio/nimble/velox/VeloxWriter.h"
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/io/IoStatistics.h"
+#include "velox/common/testutil/TestValue.h"
+#include "velox/vector/DictionaryVector.h"
+#include "velox/vector/tests/utils/VectorTestBase.h"
+
+#include <gtest/gtest.h>
+
+#include "folly/Random.h"
+
+namespace facebook::nimble {
+namespace {
+
+using namespace facebook::velox;
+
+// Tests for StringColumnReader covering VARCHAR and VARBINARY edge cases.
+class StringColumnReaderTest : public ::testing::Test,
+                               public velox::test::VectorTestBase,
+                               public ::testing::WithParamInterface<bool> {
+ protected:
+  static void SetUpTestCase() {
+    memory::initializeMemoryManager(velox::memory::MemoryManager::Options{});
+    common::testutil::TestValue::enable();
+    registerSelectiveNimbleReaderFactory();
+  }
+
+  static void TearDownTestCase() {
+    unregisterSelectiveNimbleReaderFactory();
+  }
+
+  memory::MemoryPool* rootPool() {
+    return rootPool_.get();
+  }
+
+  struct Readers {
+    std::unique_ptr<dwio::common::Reader> reader;
+    std::unique_ptr<dwio::common::RowReader> rowReader;
+  };
+
+  Readers makeReaders(
+      const RowVectorPtr& expected,
+      const std::string& file,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      bool stringDecoderZeroCopy) {
+    auto readFile = std::make_shared<InMemoryReadFile>(file);
+    auto factory =
+        dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
+    dwio::common::ReaderOptions options(pool());
+    options.setDataIoStats(dataIoStats_);
+    options.setMetadataIoStats(metadataIoStats_);
+    options.setScanSpec(scanSpec);
+    Readers readers;
+    readers.reader = factory->createReader(
+        std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+        options);
+    auto type = asRowType(expected->type());
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setScanSpec(scanSpec);
+    rowOptions.setRequestedType(type);
+    rowOptions.setStringDecoderZeroCopy(stringDecoderZeroCopy);
+    rowOptions.setNimblePreserveDictionaryEncoding(stringDecoderZeroCopy);
+    readers.rowReader = readers.reader->createRowReader(rowOptions);
+    return readers;
+  }
+
+  Readers makeReaders(
+      const RowVectorPtr& input,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      bool stringDecoderZeroCopy) {
+    return makeReaders(
+        input,
+        test::createNimbleFile(*rootPool(), input),
+        scanSpec,
+        stringDecoderZeroCopy);
+  }
+
+  void validate(
+      const RowVector& expected,
+      dwio::common::RowReader& rowReader,
+      int batchSize) {
+    auto result = BaseVector::create(asRowType(expected.type()), 0, pool());
+    int numScanned = 0;
+    int offset = 0;
+    while (numScanned < expected.size()) {
+      numScanned += rowReader.next(batchSize, result);
+      result->validate();
+      for (int j = 0; j < result->size(); ++j) {
+        ASSERT_TRUE(result->equalValueAt(&expected, j, offset + j))
+            << "Mismatch at row " << (offset + j);
+      }
+      offset += result->size();
+    }
+    ASSERT_EQ(numScanned, expected.size());
+    ASSERT_EQ(0, rowReader.next(1, result));
+  }
+
+  void validateWithFilter(
+      const RowVector& input,
+      dwio::common::RowReader& rowReader,
+      int batchSize,
+      const std::function<bool(int)>& filter) {
+    auto result = BaseVector::create(asRowType(input.type()), 0, pool());
+    int numScanned = 0;
+    int i = 0;
+    while (numScanned < input.size()) {
+      numScanned += rowReader.next(batchSize, result);
+      result->validate();
+      for (int j = 0; j < result->size(); ++j) {
+        for (;;) {
+          ASSERT_LT(i, input.size());
+          if (filter(i)) {
+            break;
+          }
+          ++i;
+        }
+        ASSERT_TRUE(result->equalValueAt(&input, j, i))
+            << "Mismatch at input row " << i;
+        ++i;
+      }
+    }
+    while (i < input.size()) {
+      ASSERT_FALSE(filter(i));
+      ++i;
+    }
+    ASSERT_EQ(numScanned, input.size());
+    ASSERT_EQ(0, rowReader.next(1, result));
+  }
+
+  const std::shared_ptr<io::IoStatistics> dataIoStats_{
+      std::make_shared<io::IoStatistics>()};
+  const std::shared_ptr<io::IoStatistics> metadataIoStats_{
+      std::make_shared<io::IoStatistics>()};
+};
+
+// Returns the encoding of a vector, loading through lazy wrappers if present.
+VectorEncoding::Simple getEncoding(const VectorPtr& vector) {
+  return BaseVector::loadedVectorShared(vector)->encoding();
+}
+
+// Validates correctness and checks the expected encoding per batch.
+// expectedEncodings[i] is the expected encoding for the i-th non-empty batch.
+// totalRows is the total number of rows in the file (used to drive the read
+// loop). expected is the expected string column values (only qualifying rows).
+// childIndex selects which child of the result RowVector to check.
+void validateWithEncodingChecks(
+    const BaseVector& expected,
+    dwio::common::RowReader& rowReader,
+    int batchSize,
+    int totalRows,
+    const std::vector<VectorEncoding::Simple>& expectedEncodings,
+    const RowTypePtr& resultType,
+    velox::memory::MemoryPool* pool,
+    int childIndex = 0) {
+  auto result = BaseVector::create(resultType, 0, pool);
+  int numScanned = 0;
+  int outputOffset = 0;
+  int batchIndex = 0;
+  while (numScanned < totalRows) {
+    numScanned += rowReader.next(batchSize, result);
+    result->validate();
+    if (result->size() == 0) {
+      continue;
+    }
+    auto* row = result->asUnchecked<RowVector>();
+    auto stringChild = BaseVector::loadedVectorShared(row->childAt(childIndex));
+    ASSERT_LT(batchIndex, expectedEncodings.size());
+    EXPECT_EQ(stringChild->encoding(), expectedEncodings[batchIndex])
+        << "Non-empty batch " << batchIndex << " at output offset "
+        << outputOffset << " has unexpected encoding";
+    for (int j = 0; j < result->size(); ++j) {
+      ASSERT_TRUE(stringChild->equalValueAt(&expected, j, outputOffset + j))
+          << "Mismatch at row " << (outputOffset + j);
+    }
+    outputOffset += result->size();
+    ++batchIndex;
+  }
+  ASSERT_EQ(outputOffset, expected.size());
+  ASSERT_EQ(0, rowReader.next(1, result));
+}
+
+// Strings shorter than StringView::kInlineSize (12 bytes).
+TEST_P(StringColumnReaderTest, shortStrings) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          100, [](auto i) { return std::to_string(i); }),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 23);
+}
+
+// Strings longer than inline size.
+TEST_P(StringColumnReaderTest, longStrings) {
+  const bool stringDecoderZeroCopy = GetParam();
+  const std::string prefix(20, 'x');
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          50, [&](auto i) { return prefix + std::to_string(i); }),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 13);
+}
+
+// Alternating short and long strings.
+TEST_P(StringColumnReaderTest, mixedLengthStrings) {
+  const bool stringDecoderZeroCopy = GetParam();
+  const std::string longPrefix(20, 'y');
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          100,
+          [&](auto i) {
+            return i % 2 == 0 ? std::to_string(i)
+                              : longPrefix + std::to_string(i);
+          }),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 17);
+}
+
+// Strings with null values.
+TEST_P(StringColumnReaderTest, stringsWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          100, [](auto i) { return "str_" + std::to_string(i); }, nullEvery(5)),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 11);
+}
+
+// All-null string column.
+TEST_P(StringColumnReaderTest, allNullStrings) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto input = makeRowVector({
+      makeConstant<StringView>(std::nullopt, 50),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  auto result = BaseVector::create(input->type(), 0, pool());
+  ASSERT_EQ(readers.rowReader->next(50, result), 50);
+  auto* row = result->asUnchecked<RowVector>();
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(row->childAt(0)->isNullAt(i));
+  }
+}
+
+// All empty "" strings.
+TEST_P(StringColumnReaderTest, emptyStrings) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(50, [](auto) { return ""; }),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 50);
+}
+
+// VARBINARY type (shares reader with VARCHAR).
+TEST_P(StringColumnReaderTest, varbinaryColumn) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          50,
+          [](auto i) {
+            std::string s(4, '\0');
+            s[0] = static_cast<char>(i);
+            s[1] = static_cast<char>(i + 1);
+            s[2] = static_cast<char>(i + 2);
+            s[3] = static_cast<char>(i + 3);
+            return std::move(s);
+          }),
+  });
+  // We write as VARCHAR but the byte content round-trips the same way.
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 50);
+}
+
+// BytesValues filter on string column.
+TEST_P(StringColumnReaderTest, stringBytesFilter) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto c0 = makeFlatVector<std::string>(
+      100, [](auto i) { return "val_" + std::to_string(i % 10); });
+  auto input = makeRowVector({c0});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BytesValues>(
+          std::vector<std::string>{"val_3", "val_7"}, false));
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithFilter(*input, *readers.rowReader, 23, [](auto i) {
+    return i % 10 == 3 || i % 10 == 7;
+  });
+}
+
+// BytesRange filter on string column.
+TEST_P(StringColumnReaderTest, stringBytesRangeFilter) {
+  const bool stringDecoderZeroCopy = GetParam();
+  auto c0 = makeFlatVector<std::string>(
+      100, [](auto i) { return "val_" + std::to_string(i % 10); });
+  auto input = makeRowVector({c0});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BytesRange>(
+          "val_3", false, false, "val_5", false, false, false));
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithFilter(*input, *readers.rowReader, 23, [](auto i) {
+    auto val = "val_" + std::to_string(i % 10);
+    return val >= "val_3" && val <= "val_5";
+  });
+}
+
+// Small batch sizes to exercise skip positioning.
+TEST_P(StringColumnReaderTest, stringSkipAndRead) {
+  const bool stringDecoderZeroCopy = GetParam();
+  const std::string longPrefix(15, 'z');
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          100,
+          [&](auto i) {
+            return i % 3 == 0 ? std::to_string(i)
+                              : longPrefix + std::to_string(i);
+          }),
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validate(*input, *readers.rowReader, 7);
+}
+
+// Verifies that dictionary state is correctly invalidated when skip crosses
+// a chunk boundary. Without the onChunkLoad callback, alphabet_ would retain
+// stale string_views from the previous chunk, producing corrupted output.
+TEST_P(StringColumnReaderTest, skipAcrossChunkBoundary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    // Dict vector path requires stringDecoderZeroCopy.
+    return;
+  }
+
+  // Chunk 1: 500 rows with alphabet {"aaa", "bbb", "ccc"}.
+  auto chunk1 = makeRowVector({makeFlatVector<std::string>(500, [](auto i) {
+    return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+  })});
+  // Chunk 2: 500 rows with a completely different alphabet {"xxx", "yyy"}.
+  auto chunk2 = makeRowVector({makeFlatVector<std::string>(500, [](auto i) {
+    return std::vector<std::string>{"xxx", "yyy"}[i % 2];
+  })});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  // Build expected vector by concatenating both chunks.
+  auto expected = makeRowVector({makeFlatVector<std::string>(1000, [](auto i) {
+    if (i < 500) {
+      return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+    }
+    return std::vector<std::string>{"xxx", "yyy"}[(i - 500) % 2];
+  })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+
+  // Use a batch size that forces the reader to skip across the chunk boundary.
+  // Read batch 1 (rows 0-199) from chunk 1, then skip to batch 3 (rows 400+)
+  // which crosses the chunk boundary at row 500.
+  validate(*expected, *readers.rowReader, 200);
+}
+
+// Verifies that dictionary state is invalidated when the remainingValues gate
+// forces a flat-path fallback mid-file. With 2 chunks of 300 rows and batch
+// size 200:
+//   Read 1 (rows 0-199): chunk 1 has 300 remaining >= 200, dict path taken,
+//     alphabet built from chunk 1.
+//   Read 2 (rows 200-399): chunk 1 has only 100 remaining < 200, falls to flat
+//     path which must clear dictionary state.
+//   Read 3 (rows 400-599): chunk 2 has enough rows, dict path re-entered.
+//     Must rebuild alphabet from chunk 2, not reuse stale chunk 1 alphabet.
+TEST_P(StringColumnReaderTest, flatFallbackClearsDictionaryState) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    return;
+  }
+
+  auto chunk1 = makeRowVector({makeFlatVector<std::string>(300, [](auto i) {
+    return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+  })});
+  auto chunk2 = makeRowVector({makeFlatVector<std::string>(300, [](auto i) {
+    return std::vector<std::string>{"xxx", "yyy"}[i % 2];
+  })});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  auto expected = makeRowVector({makeFlatVector<std::string>(600, [](auto i) {
+    if (i < 300) {
+      return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+    }
+    return std::vector<std::string>{"xxx", "yyy"}[(i - 300) % 2];
+  })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expected->childAt(0),
+      *readers.rowReader,
+      200,
+      /*totalRows=*/600,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      asRowType(expected->type()),
+      pool());
+}
+
+// When the skip in prepareRead crosses a chunk boundary mid-file, the
+// decoder loads a new chunk. The dictionary state must be rebuilt from
+// the new chunk's encoding.
+TEST_P(StringColumnReaderTest, skipAcrossChunkBoundaryMidFile) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kChunkRows = 500;
+  constexpr int kBatchSize = 250;
+
+  auto chunk1 = makeRowVector({
+      makeFlatVector<int64_t>(kChunkRows, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          kChunkRows,
+          [](auto i) {
+            return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+          }),
+  });
+  auto chunk2 = makeRowVector({
+      makeFlatVector<int64_t>(
+          kChunkRows, [](auto i) { return kChunkRows + i; }),
+      makeFlatVector<std::string>(
+          kChunkRows,
+          [](auto i) { return std::vector<std::string>{"xxx", "yyy"}[i % 2]; }),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  // Filter on c0: accept [0, 249] ∪ [600, 900]. c1 has no filter.
+  auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*readType);
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(
+          0, kBatchSize - 1, /*nullAllowed=*/false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(600, 900, /*nullAllowed=*/false));
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintMultiRange>(
+          std::move(ranges), /*nullAllowed=*/false));
+
+  auto expectedStrings = makeFlatVector<std::string>(551, [](auto i) {
+    if (i < 250) {
+      return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+    }
+    int chunk2Offset = (i - 250) + 100;
+    return std::vector<std::string>{"xxx", "yyy"}[chunk2Offset % 2];
+  });
+
+  auto readers = makeReaders(chunk1, file, scanSpec, stringDecoderZeroCopy);
+
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expectedStrings,
+      *readers.rowReader,
+      kBatchSize,
+      /*totalRows=*/2 * kChunkRows,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      readType,
+      pool(),
+      /*childIndex=*/1);
+}
+
+// Within-chunk dict read with a filter on a sibling column that creates
+// row gaps. The string column takes the dict path (no filter on its own
+// scanSpec), and the visitor's gap-skipping logic is exercised.
+TEST_P(StringColumnReaderTest, skipWithinChunkReturnsDictionary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 500;
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>(kRows, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          kRows,
+          [](auto i) {
+            return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+          }),
+  });
+
+  auto file = test::createNimbleFile(*rootPool(), input);
+
+  // Filter on c0: accept first 300 rows only (creating a gap at end).
+  auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*readType);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(0, 299, /*nullAllowed=*/false));
+
+  auto expectedStrings = makeFlatVector<std::string>(300, [](auto i) {
+    return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+  });
+
+  auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expectedStrings,
+      *readers.rowReader,
+      /*batchSize=*/100,
+      /*totalRows=*/kRows,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      readType,
+      pool(),
+      /*childIndex=*/1);
+}
+
+// Dict recovery after skip crosses a chunk boundary via filter gaps.
+// Two scenarios: (1) skip within a batch crosses the boundary, (2) entire
+// batch rejected by filter causes a between-batch skip across the boundary.
+TEST_P(StringColumnReaderTest, skipAcrossChunkBoundaryDictRecovery) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // Scenario 1: mid-batch filter gap crosses chunk boundary.
+  // 2 chunks of 400 rows. Filter accepts [0,349] + [600,799].
+  // Batch 2 (rows 250-499): accepts 250-349, then skip from 350 to 600
+  // crosses chunk boundary → flat. Batch 3 (rows 600+): dict recovery.
+  {
+    constexpr int kChunkRows = 400;
+    auto chunk1 = makeRowVector({
+        makeFlatVector<int64_t>(kChunkRows, [](auto i) { return i; }),
+        makeFlatVector<std::string>(
+            kChunkRows,
+            [](auto i) {
+              return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+            }),
+    });
+    auto chunk2 = makeRowVector({
+        makeFlatVector<int64_t>(
+            kChunkRows, [](auto i) { return kChunkRows + i; }),
+        makeFlatVector<std::string>(
+            kChunkRows,
+            [](auto i) {
+              return std::vector<std::string>{"xxx", "yyy"}[i % 2];
+            }),
+    });
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(),
+        {chunk1, chunk2},
+        writerOptions,
+        /*flushAfterWrite=*/false);
+
+    auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*readType);
+    std::vector<std::unique_ptr<common::BigintRange>> ranges;
+    ranges.push_back(
+        std::make_unique<common::BigintRange>(0, 349, /*nullAllowed=*/false));
+    ranges.push_back(
+        std::make_unique<common::BigintRange>(
+            600, 2 * kChunkRows - 1, /*nullAllowed=*/false));
+    scanSpec->childByName("c0")->setFilter(
+        std::make_unique<common::BigintMultiRange>(
+            std::move(ranges), /*nullAllowed=*/false));
+
+    using E = VectorEncoding::Simple;
+    auto expectedStrings = makeFlatVector<std::string>(550, [](auto i) {
+      if (i < 350) {
+        return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+      }
+      int chunk2Offset = (i - 350) + 200;
+      return std::vector<std::string>{"xxx", "yyy"}[chunk2Offset % 2];
+    });
+
+    auto readers = makeReaders(chunk1, file, scanSpec, stringDecoderZeroCopy);
+    validateWithEncodingChecks(
+        *expectedStrings,
+        *readers.rowReader,
+        /*batchSize=*/250,
+        /*totalRows=*/2 * kChunkRows,
+        {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+        readType,
+        pool(),
+        /*childIndex=*/1);
+  }
+
+  // Scenario 2: entire batch rejected by filter, between-batch skip crosses
+  // chunk boundary. 2 chunks of 500 rows. Filter accepts [0,499] + [750,999].
+  // Batch 3 (rows 500-749): all rejected → c1 not loaded. Batch 4 (rows
+  // 750+): ensureLoaded loads chunk 2, skip 250 within chunk 2 → dict.
+  {
+    constexpr int kChunkRows = 500;
+    auto chunk1 = makeRowVector({
+        makeFlatVector<int64_t>(kChunkRows, [](auto i) { return i; }),
+        makeFlatVector<std::string>(
+            kChunkRows,
+            [](auto i) {
+              return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+            }),
+    });
+    auto chunk2 = makeRowVector({
+        makeFlatVector<int64_t>(
+            kChunkRows, [](auto i) { return kChunkRows + i; }),
+        makeFlatVector<std::string>(
+            kChunkRows,
+            [](auto i) {
+              return std::vector<std::string>{"xxx", "yyy"}[i % 2];
+            }),
+    });
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(),
+        {chunk1, chunk2},
+        writerOptions,
+        /*flushAfterWrite=*/false);
+
+    auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*readType);
+    std::vector<std::unique_ptr<common::BigintRange>> ranges;
+    ranges.push_back(
+        std::make_unique<common::BigintRange>(
+            0, kChunkRows - 1, /*nullAllowed=*/false));
+    ranges.push_back(
+        std::make_unique<common::BigintRange>(
+            750, 2 * kChunkRows - 1, /*nullAllowed=*/false));
+    scanSpec->childByName("c0")->setFilter(
+        std::make_unique<common::BigintMultiRange>(
+            std::move(ranges), /*nullAllowed=*/false));
+
+    using E = VectorEncoding::Simple;
+    auto expectedStrings = makeFlatVector<std::string>(750, [](auto i) {
+      if (i < 500) {
+        return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+      }
+      int chunk2Offset = (i - 500) + 250;
+      return std::vector<std::string>{"xxx", "yyy"}[chunk2Offset % 2];
+    });
+
+    auto readers = makeReaders(chunk1, file, scanSpec, stringDecoderZeroCopy);
+    validateWithEncodingChecks(
+        *expectedStrings,
+        *readers.rowReader,
+        /*batchSize=*/250,
+        /*totalRows=*/2 * kChunkRows,
+        {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+        readType,
+        pool(),
+        /*childIndex=*/1);
+  }
+}
+
+// Flatmap string column read via dictionary path.
+// When a string column is inside a flatmap, rows where the key is absent have
+// inMap=0 (null). The encoding only has data for in-map rows. The dictionary
+// path must account for these nulls when reading indices. If kHasNulls is
+// ignored in readWithVisitorImpl, the encoding will try to read more
+// values than it contains.
+// Read batch spans chunk boundary. With multi-chunk dictionary support,
+// the batch crosses the boundary and merges alphabets from both chunks.
+TEST_P(StringColumnReaderTest, readAcrossChunkBoundary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  auto chunk1 = makeRowVector({makeFlatVector<std::string>(300, [](auto i) {
+    return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+  })});
+  auto chunk2 = makeRowVector({makeFlatVector<std::string>(300, [](auto i) {
+    return std::vector<std::string>{"xxx", "yyy"}[i % 2];
+  })});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  auto expected = makeRowVector({makeFlatVector<std::string>(600, [](auto i) {
+    if (i < 300) {
+      return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+    }
+    return std::vector<std::string>{"xxx", "yyy"}[(i - 300) % 2];
+  })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expected->childAt(0),
+      *readers.rowReader,
+      200,
+      /*totalRows=*/600,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      asRowType(expected->type()),
+      pool());
+}
+
+// Read across stripe boundary with pure Dictionary encoding (MC excluded).
+// Each stripe has a different alphabet. The reader must rebuild dictionary
+// state when crossing stripes.
+TEST_P(StringColumnReaderTest, readAcrossStripeBoundary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kStripeRows = 150;
+  auto stripe1 =
+      makeRowVector({makeFlatVector<std::string>(kStripeRows, [](auto i) {
+        return std::vector<std::string>{"alpha", "bravo", "charlie"}[i % 3];
+      })});
+  auto stripe2 =
+      makeRowVector({makeFlatVector<std::string>(kStripeRows, [](auto i) {
+        return std::vector<std::string>{"delta", "echo"}[i % 2];
+      })});
+
+  auto readFactors = ManualEncodingSelectionPolicyFactory::defaultReadFactors();
+  std::erase_if(readFactors, [](const auto& pair) {
+    return pair.first == EncodingType::MainlyConstant;
+  });
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.encodingSelectionPolicyFactory =
+      [readFactors](DataType dataType) {
+        return ManualEncodingSelectionPolicyFactory(readFactors)
+            .createPolicy(dataType);
+      };
+  auto file = test::createNimbleFile(
+      *rootPool(), {stripe1, stripe2}, writerOptions, /*flushAfterWrite=*/true);
+
+  auto expected =
+      makeRowVector({makeFlatVector<std::string>(kStripeRows * 2, [](auto i) {
+        if (i < kStripeRows) {
+          return std::vector<std::string>{"alpha", "bravo", "charlie"}[i % 3];
+        }
+        return std::vector<std::string>{"delta", "echo"}[(i - kStripeRows) % 2];
+      })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expected->childAt(0),
+      *readers.rowReader,
+      100,
+      /*totalRows=*/2 * kStripeRows,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      asRowType(expected->type()),
+      pool());
+}
+
+TEST_P(StringColumnReaderTest, flatMapStringDictionaryPath) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // Write map<int8_t, varchar> as a flatmap. Key 1 is present in all rows,
+  // key 2 is present in only some rows (creating inMap nulls for key 2).
+  constexpr int kRows = 100;
+  std::vector<int8_t> allKeys;
+  std::vector<std::string> allVals;
+  std::vector<vector_size_t> mapOffsets;
+  std::vector<vector_size_t> mapSizes;
+  for (int i = 0; i < kRows; ++i) {
+    mapOffsets.push_back(allKeys.size());
+    allKeys.push_back(1);
+    allVals.push_back("val_" + std::to_string(i % 5));
+    if (i % 3 != 0) {
+      allKeys.push_back(2);
+      allVals.push_back("key2_" + std::to_string(i % 4));
+    }
+    mapSizes.push_back(allKeys.size() - mapOffsets.back());
+  }
+  auto keysFv = makeFlatVector<int8_t>(allKeys);
+  auto valsFv = makeFlatVector<std::string>(allVals);
+  auto offBuf = allocateOffsets(kRows, pool());
+  auto sizBuf = allocateSizes(kRows, pool());
+  auto* rawOff = offBuf->asMutable<vector_size_t>();
+  auto* rawSiz = sizBuf->asMutable<vector_size_t>();
+  for (int i = 0; i < kRows; ++i) {
+    rawOff[i] = mapOffsets[i];
+    rawSiz[i] = mapSizes[i];
+  }
+  auto input = makeRowVector({std::make_shared<MapVector>(
+      pool(),
+      MAP(TINYINT(), VARCHAR()),
+      nullptr,
+      kRows,
+      offBuf,
+      sizBuf,
+      keysFv,
+      valsFv)});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+  auto file = test::createNimbleFile(*rootPool(), input, writerOptions);
+
+  // Read back as struct with flatmap-as-struct projection.
+  auto outType = ROW({"c0"}, {ROW({"1", "2"}, {VARCHAR(), VARCHAR()})});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*outType);
+  scanSpec->childByName("c0")->setFlatMapAsStruct(true);
+
+  auto readFile = std::make_shared<InMemoryReadFile>(file);
+  auto factory =
+      dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
+  dwio::common::ReaderOptions options(pool());
+  options.setDataIoStats(dataIoStats_);
+  options.setMetadataIoStats(metadataIoStats_);
+  options.setScanSpec(scanSpec);
+  auto reader = factory->createReader(
+      std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+      options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setScanSpec(scanSpec);
+  rowOptions.setRequestedType(asRowType(input->type()));
+  rowOptions.setStringDecoderZeroCopy(true);
+  rowOptions.setNimblePreserveDictionaryEncoding(true);
+  auto rowReader = reader->createRowReader(rowOptions);
+
+  // Build expected output: key 1 always present, key 2 null when i%3==0.
+  auto expected = makeRowVector({makeRowVector(
+      {"1", "2"},
+      {
+          makeFlatVector<std::string>(
+              kRows, [](auto i) { return "val_" + std::to_string(i % 5); }),
+          makeFlatVector<std::string>(
+              kRows,
+              [](auto i) { return "key2_" + std::to_string(i % 4); },
+              [](auto i) { return i % 3 == 0; }),
+      })});
+
+  auto result = BaseVector::create(outType, 0, pool());
+  int numScanned = 0;
+  int offset = 0;
+  while (numScanned < kRows) {
+    numScanned += rowReader->next(23, result);
+    result->validate();
+    for (int j = 0; j < result->size(); ++j) {
+      ASSERT_TRUE(result->equalValueAt(expected.get(), j, offset + j))
+          << "Mismatch at row " << (offset + j) << ": expected "
+          << expected->toString(offset + j) << " got " << result->toString(j);
+    }
+    offset += result->size();
+  }
+  ASSERT_EQ(numScanned, kRows);
+  ASSERT_EQ(0, rowReader->next(1, result));
+}
+
+// Multi-chunk flatmap string dictionary path. Tests kHasNulls=true dict
+// index reading across chunk boundaries with inMap nulls. Key 2 is absent
+// in some rows (inMap=0), and the batch spans two chunks.
+TEST_P(StringColumnReaderTest, flatMapStringDictionaryPathMultiChunk) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRowsPerChunk = 200;
+  constexpr int kTotalRows = 2 * kRowsPerChunk;
+
+  auto buildMapVector = [&](int startRow, int numRows) {
+    std::vector<int8_t> keys;
+    std::vector<std::string> vals;
+    std::vector<vector_size_t> offsets;
+    std::vector<vector_size_t> sizes;
+    for (int i = 0; i < numRows; ++i) {
+      int globalRow = startRow + i;
+      offsets.push_back(keys.size());
+      keys.push_back(1);
+      vals.push_back("val_" + std::to_string(globalRow % 5));
+      if (globalRow % 3 != 0) {
+        keys.push_back(2);
+        vals.push_back("key2_" + std::to_string(globalRow % 4));
+      }
+      sizes.push_back(keys.size() - offsets.back());
+    }
+    auto keysFv = makeFlatVector<int8_t>(keys);
+    auto valsFv = makeFlatVector<std::string>(vals);
+    auto offBuf = allocateOffsets(numRows, pool());
+    auto sizBuf = allocateSizes(numRows, pool());
+    auto* rawOff = offBuf->asMutable<vector_size_t>();
+    auto* rawSiz = sizBuf->asMutable<vector_size_t>();
+    for (int i = 0; i < numRows; ++i) {
+      rawOff[i] = offsets[i];
+      rawSiz[i] = sizes[i];
+    }
+    return makeRowVector({std::make_shared<MapVector>(
+        pool(),
+        MAP(TINYINT(), VARCHAR()),
+        nullptr,
+        numRows,
+        offBuf,
+        sizBuf,
+        keysFv,
+        valsFv)});
+  };
+
+  auto chunk1 = buildMapVector(0, kRowsPerChunk);
+  auto chunk2 = buildMapVector(kRowsPerChunk, kRowsPerChunk);
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  auto outType = ROW({"c0"}, {ROW({"1", "2"}, {VARCHAR(), VARCHAR()})});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*outType);
+  scanSpec->childByName("c0")->setFlatMapAsStruct(true);
+
+  auto readFile = std::make_shared<InMemoryReadFile>(file);
+  auto factory =
+      dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE);
+  dwio::common::ReaderOptions options(pool());
+  options.setDataIoStats(dataIoStats_);
+  options.setMetadataIoStats(metadataIoStats_);
+  options.setScanSpec(scanSpec);
+  auto reader = factory->createReader(
+      std::make_unique<dwio::common::BufferedInput>(readFile, *pool()),
+      options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setScanSpec(scanSpec);
+  rowOptions.setRequestedType(asRowType(chunk1->type()));
+  rowOptions.setStringDecoderZeroCopy(true);
+  rowOptions.setNimblePreserveDictionaryEncoding(true);
+  auto rowReader = reader->createRowReader(rowOptions);
+
+  auto expected = makeRowVector({makeRowVector(
+      {"1", "2"},
+      {
+          makeFlatVector<std::string>(
+              kTotalRows,
+              [](auto i) { return "val_" + std::to_string(i % 5); }),
+          makeFlatVector<std::string>(
+              kTotalRows,
+              [](auto i) { return "key2_" + std::to_string(i % 4); },
+              [](auto i) { return i % 3 == 0; }),
+      })});
+
+  // Batch size 300 spans the chunk boundary at row 200.
+  auto result = BaseVector::create(outType, 0, pool());
+  int numScanned = 0;
+  int offset = 0;
+  while (numScanned < kTotalRows) {
+    numScanned += rowReader->next(300, result);
+    result->validate();
+    for (int j = 0; j < result->size(); ++j) {
+      ASSERT_TRUE(result->equalValueAt(expected.get(), j, offset + j))
+          << "Mismatch at row " << (offset + j);
+    }
+    offset += result->size();
+  }
+  ASSERT_EQ(numScanned, kTotalRows);
+  ASSERT_EQ(0, rowReader->next(1, result));
+}
+
+// Mainly-constant string column with chunking. The data shape naturally
+// triggers MainlyConstant→Dictionary encoding: a long dominant common value
+// with a small repeating "other" alphabet. The read batch spans multiple
+// chunks, exercising readIndicesWithVisitor across chunk boundaries in
+// ChunkedDecoder's loop.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryMultiChunk) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+  const int numRows = 10000;
+  // ~95% common value, ~5% cycling through 3 other values.
+  // The long common string makes MC encoding strongly preferred over plain
+  // Dictionary. The repeating small "other" alphabet ensures Dictionary is
+  // selected for the sub-encoding.
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          numRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          }),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  // Chunk every other write: 1000 rows per chunk.
+  auto writeCount = std::make_shared<int>(0);
+  writerOptions.flushPolicyFactory = [writeCount] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return false; },
+        [writeCount](const StripeProgress&) {
+          return ++(*writeCount) % 2 == 0;
+        });
+  };
+
+  // Write 500 rows per batch → chunks of 1000 rows (2 writes per chunk).
+  // Each chunk has ~50 "other" values (3 distinct, ~17 repeats each),
+  // enough for Dictionary to be selected for the sub-encoding.
+  std::string file;
+  {
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    VeloxWriter writer(
+        input->type(),
+        std::move(writeFile),
+        *rootPool(),
+        std::move(writerOptions));
+    const int batchWriteSize = 500;
+    for (int i = 0; i < numRows; i += batchWriteSize) {
+      writer.write(input->slice(i, std::min(batchWriteSize, numRows - i)));
+    }
+    writer.close();
+  }
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      /*batchSize=*/5000,
+      /*totalRows=*/numRows,
+      {E::DICTIONARY, E::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Same as above but with nulls.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryMultiChunkWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+  const int numRows = 10000;
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          numRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          },
+          nullEvery(7)),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  auto writeCount = std::make_shared<int>(0);
+  writerOptions.flushPolicyFactory = [writeCount] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return false; },
+        [writeCount](const StripeProgress&) {
+          return ++(*writeCount) % 2 == 0;
+        });
+  };
+
+  std::string file;
+  {
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    VeloxWriter writer(
+        input->type(),
+        std::move(writeFile),
+        *rootPool(),
+        std::move(writerOptions));
+    const int batchWriteSize = 500;
+    for (int i = 0; i < numRows; i += batchWriteSize) {
+      writer.write(input->slice(i, std::min(batchWriteSize, numRows - i)));
+    }
+    writer.close();
+  }
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      /*batchSize=*/5000,
+      /*totalRows=*/numRows,
+      {E::DICTIONARY, E::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Basic mainly-constant string read: ~95% common value with a small other
+// alphabet. Naturally triggers Nullable<MainlyConstant<Dictionary>> encoding.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 500;
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          kRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          }),
+  });
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      kRows,
+      /*totalRows=*/kRows,
+      {VectorEncoding::Simple::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Mainly-constant string with nulls.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 500;
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          kRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          },
+          nullEvery(7)),
+  });
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      kRows,
+      /*totalRows=*/kRows,
+      {VectorEncoding::Simple::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Mainly-constant across stripe boundaries: two stripes with different
+// common values and different "other" alphabets.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryAcrossStripes) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kStripeRows = 200;
+  const std::string common1(50, 'x');
+  const std::string common2(50, 'y');
+  const std::string others1[] = {"alpha", "bravo", "charlie"};
+  const std::string others2[] = {"delta", "echo", "foxtrot"};
+  auto stripe1 = makeRowVector({
+      makeFlatVector<std::string>(
+          kStripeRows,
+          [&](auto i) { return i % 20 == 0 ? others1[i % 3] : common1; }),
+  });
+  auto stripe2 = makeRowVector({
+      makeFlatVector<std::string>(
+          kStripeRows,
+          [&](auto i) { return i % 20 == 0 ? others2[i % 3] : common2; }),
+  });
+
+  // Force MC→Dict via encoding layout tree. The writer wraps in
+  // Nullable automatically for nullable columns.
+  EncodingLayout dictLayout{
+      EncodingType::Dictionary,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  EncodingLayout mainlyConstLayout{
+      EncodingType::MainlyConstant,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::move(dictLayout)}};
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.encodingLayoutTree.emplace(
+      Kind::Row,
+      std::
+          unordered_map<EncodingLayoutTree::StreamIdentifier, EncodingLayout>{},
+      "",
+      std::vector<EncodingLayoutTree>{EncodingLayoutTree{
+          Kind::Scalar, {{0, std::move(mainlyConstLayout)}}, "c0"}});
+  auto file = test::createNimbleFile(
+      *rootPool(),
+      {stripe1, stripe2},
+      writerOptions,
+      /*flushAfterWrite=*/true);
+
+  auto expected = makeRowVector({
+      makeFlatVector<std::string>(
+          kStripeRows * 2,
+          [&](auto i) {
+            if (i < kStripeRows) {
+              return i % 20 == 0 ? others1[i % 3] : common1;
+            }
+            auto j = i - kStripeRows;
+            return j % 20 == 0 ? others2[j % 3] : common2;
+          }),
+  });
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expected->childAt(0),
+      *readers.rowReader,
+      100,
+      /*totalRows=*/2 * kStripeRows,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      asRowType(expected->type()),
+      pool());
+}
+
+// Mainly-constant string column with chunking where read batches align with
+// chunk boundaries. This exercises the non-fallback dictionary fast path for
+// chunked layouts: each batch fits within a single chunk, so the dictionary
+// state (alphabet, indices) remains valid for the entire read.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryAlignedChunks) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  const int numRows = 10000;
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          numRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          }),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  auto writeCount = std::make_shared<int>(0);
+  writerOptions.flushPolicyFactory = [writeCount] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return false; },
+        [writeCount](const StripeProgress&) {
+          return ++(*writeCount) % 2 == 0;
+        });
+  };
+
+  std::string file;
+  {
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    VeloxWriter writer(
+        input->type(),
+        std::move(writeFile),
+        *rootPool(),
+        std::move(writerOptions));
+    const int batchWriteSize = 500;
+    for (int i = 0; i < numRows; i += batchWriteSize) {
+      writer.write(input->slice(i, std::min(batchWriteSize, numRows - i)));
+    }
+    writer.close();
+  }
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+  // Batch size fits within a single chunk (1000 rows per chunk), so all
+  // batches use the dictionary path. With 10 chunks of 1000 rows and
+  // batch size 500, we get 20 batches — each within a single chunk.
+  std::vector<VectorEncoding::Simple> expectedEncodings(
+      20, VectorEncoding::Simple::DICTIONARY);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      /*batchSize=*/500,
+      /*totalRows=*/numRows,
+      expectedEncodings,
+      asRowType(input->type()),
+      pool());
+}
+
+// Same as mainlyConstantDictionaryAlignedChunks but with nulls.
+TEST_P(StringColumnReaderTest, mainlyConstantDictionaryAlignedChunksWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  const int numRows = 10000;
+  const std::string commonValue(50, 'x');
+  const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          numRows,
+          [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+          },
+          nullEvery(7)),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  auto writeCount = std::make_shared<int>(0);
+  writerOptions.flushPolicyFactory = [writeCount] {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return false; },
+        [writeCount](const StripeProgress&) {
+          return ++(*writeCount) % 2 == 0;
+        });
+  };
+
+  std::string file;
+  {
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    VeloxWriter writer(
+        input->type(),
+        std::move(writeFile),
+        *rootPool(),
+        std::move(writerOptions));
+    const int batchWriteSize = 500;
+    for (int i = 0; i < numRows; i += batchWriteSize) {
+      writer.write(input->slice(i, std::min(batchWriteSize, numRows - i)));
+    }
+    writer.close();
+  }
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+  std::vector<VectorEncoding::Simple> expectedEncodings(
+      20, VectorEncoding::Simple::DICTIONARY);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      /*batchSize=*/500,
+      /*totalRows=*/numRows,
+      expectedEncodings,
+      asRowType(input->type()),
+      pool());
+}
+
+// RLE→Dictionary string column returns DictionaryVector. Uses forced
+// encoding layout to create RLE wrapping Dictionary for string values
+// with repeated patterns (natural RLE runs).
+TEST_P(StringColumnReaderTest, rleDictionaryVector) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kStripeRows = 300;
+  const std::string values[] = {"alpha", "bravo", "charlie"};
+  // Create data with repeated runs to produce natural RLE encoding.
+  auto data = makeRowVector({
+      makeFlatVector<std::string>(
+          kStripeRows, [&](auto i) { return values[(i / 10) % 3]; }),
+  });
+
+  // Force RLE→Dictionary encoding layout.
+  EncodingLayout dictLayout{
+      EncodingType::Dictionary,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::nullopt}};
+  EncodingLayout rleLayout{
+      EncodingType::RLE,
+      {},
+      CompressionType::Uncompressed,
+      {std::nullopt, std::move(dictLayout)}};
+  VeloxWriterOptions writerOptions;
+  writerOptions.encodingLayoutTree.emplace(
+      Kind::Row,
+      std::
+          unordered_map<EncodingLayoutTree::StreamIdentifier, EncodingLayout>{},
+      "",
+      std::vector<EncodingLayoutTree>{
+          EncodingLayoutTree{Kind::Scalar, {{0, std::move(rleLayout)}}, "c0"}});
+  auto file = test::createNimbleFile(
+      *rootPool(), std::vector<VectorPtr>{data}, writerOptions);
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*data->type());
+  auto readers = makeReaders(data, file, scanSpec, stringDecoderZeroCopy);
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *data->childAt(0),
+      *readers.rowReader,
+      100,
+      /*totalRows=*/kStripeRows,
+      {E::DICTIONARY, E::DICTIONARY, E::DICTIONARY},
+      asRowType(data->type()),
+      pool());
+}
+
+// Constant string encoding — all values identical.
+TEST_P(StringColumnReaderTest, constantDictionary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 200;
+  const std::string constantValue = "always_the_same";
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          kRows, [&](auto /*i*/) { return constantValue; }),
+  });
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      kRows,
+      /*totalRows=*/kRows,
+      {VectorEncoding::Simple::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Constant string with nulls — constant non-null value, some rows null.
+TEST_P(StringColumnReaderTest, constantDictionaryWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 200;
+  const std::string constantValue = "always_the_same";
+  auto input = makeRowVector({
+      makeFlatVector<std::string>(
+          kRows,
+          [&](auto /*i*/) { return constantValue; },
+          velox::test::VectorMaker::nullEvery(7)),
+  });
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      kRows,
+      /*totalRows=*/kRows,
+      {VectorEncoding::Simple::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+}
+
+// Regression test for filter-only (DropValues) columns spanning multiple
+// chunks where the first chunk's encoding does not call addNumValues.
+//
+// The "key" column is filtered with projectOut=false (DropValues). The first
+// chunk is forced to Constant encoding, whose readWithVisitorSlow does not
+// update numValues for DropValues. The second chunk has mixed values, so the
+// Constant layout does not apply and the writer falls back to an encoding
+// whose bulkScan calls addNumValues -> setNumRows. Without the fix, the stale
+// numValues from the Constant chunk causes setNumRows to truncate outputRows,
+// silently dropping rows that passed the filter in the first chunk.
+TEST_P(StringColumnReaderTest, filterOnlyMultiChunkNumValuesSync) {
+  const bool stringDecoderZeroCopy = GetParam();
+  const std::string targetValue = "MATCH";
+
+  // Chunk 1: all rows match the filter -> Constant encoding.
+  constexpr int kChunk1Rows = 300;
+  auto chunk1 = makeRowVector(
+      {"key", "value"},
+      {makeFlatVector<StringView>(
+           kChunk1Rows, [&](auto) { return StringView(targetValue); }),
+       makeFlatVector<int64_t>(kChunk1Rows, [](auto i) { return i; })});
+
+  // Chunk 2: runs of matching / non-matching values -> RLE encoding (has
+  // bulkScan). Half the rows match.
+  constexpr int kChunk2Rows = 300;
+  constexpr int kRunLength = 10;
+  const StringView matchView(targetValue);
+  const StringView otherView("OTHER");
+  auto chunk2 = makeRowVector(
+      {"key", "value"},
+      {makeFlatVector<StringView>(
+           kChunk2Rows,
+           [&](auto i) {
+             return (i / kRunLength) % 2 == 0 ? matchView : otherView;
+           }),
+       makeFlatVector<int64_t>(
+           kChunk2Rows, [](auto i) { return kChunk1Rows + i; })});
+
+  // Force the key column to Constant encoding. Chunk 1 (all identical) uses it;
+  // chunk 2 (mixed) cannot, so the writer falls back to a bulkScan encoding.
+  EncodingLayout constantLayout{
+      EncodingType::Constant, {}, CompressionType::Uncompressed};
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  // Force one chunk per write() so the two vectors land in separate chunks
+  // within a single stripe. A single filter-only read then spans the chunk
+  // boundary, which is what triggers the numValues desync bug.
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  writerOptions.encodingLayoutTree.emplace(
+      Kind::Row,
+      std::
+          unordered_map<EncodingLayoutTree::StreamIdentifier, EncodingLayout>{},
+      "",
+      std::vector<EncodingLayoutTree>{
+          EncodingLayoutTree{
+              Kind::Scalar, {{0, std::move(constantLayout)}}, "key"},
+          EncodingLayoutTree{Kind::Scalar, {}, "value"}});
+
+  auto file = test::createNimbleFile(
+      *rootPool(),
+      {chunk1, chunk2},
+      writerOptions,
+      /*flushAfterWrite=*/false);
+
+  auto type = asRowType(chunk1->type());
+
+  auto readRows = [&](bool projectOut) -> int64_t {
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*type);
+    auto* keySpec = scanSpec->childByName("key");
+    keySpec->setFilter(
+        std::make_unique<common::BytesValues>(
+            std::vector<std::string>{targetValue}, false));
+    keySpec->setProjectOut(projectOut);
+    auto readers = makeReaders(chunk1, file, scanSpec, stringDecoderZeroCopy);
+    auto result = BaseVector::create(type, 0, pool());
+    int64_t totalRows = 0;
+    // Large batch so a single next() spans the chunk boundary.
+    while (readers.rowReader->next(100000, result) > 0) {
+      totalRows += result->size();
+    }
+    return totalRows;
+  };
+
+  // All of chunk 1 matches plus half of chunk 2.
+  const int64_t expected = kChunk1Rows + kChunk2Rows / 2;
+  ASSERT_EQ(readRows(/*projectOut=*/true), expected);
+  ASSERT_EQ(readRows(/*projectOut=*/false), expected);
+}
+
+// Verifies that the dictionary alphabet is rebuilt when crossing chunk
+// boundaries. Uses TestValue injection to inspect the alphabet at the
+// readWithDictionary entry point.
+DEBUG_ONLY_TEST_P(
+    StringColumnReaderTest,
+    chunkTransitionInvalidatesDictionaryState) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kBatchSize = 500;
+  auto chunk1 =
+      makeRowVector({makeFlatVector<std::string>(kBatchSize, [](auto i) {
+        return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+      })});
+  auto chunk2 =
+      makeRowVector({makeFlatVector<std::string>(kBatchSize, [](auto i) {
+        return std::vector<std::string>{"pp", "qq", "rr", "ss", "tt"}[i % 5];
+      })});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  std::string file;
+  {
+    auto writeFile = std::make_unique<velox::InMemoryWriteFile>(&file);
+    VeloxWriter writer(
+        chunk1->type(),
+        std::move(writeFile),
+        *rootPool(),
+        std::move(writerOptions));
+    writer.write(chunk1);
+    writer.write(chunk2);
+    writer.close();
+  }
+
+  auto expected =
+      makeRowVector({makeFlatVector<std::string>(kBatchSize * 2, [](auto i) {
+        if (i < kBatchSize) {
+          return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+        }
+        return std::vector<std::string>{
+            "pp", "qq", "rr", "ss", "tt"}[(i - kBatchSize) % 5];
+      })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+
+  int dictPathEntries = 0;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::StringColumnReader::readWithDictionary",
+      std::function<void(const std::vector<std::string_view>*)>(
+          [&](const std::vector<std::string_view>* alphabet) {
+            std::set<std::string> entries;
+            for (const auto& sv : *alphabet) {
+              entries.insert(std::string(sv));
+            }
+            if (dictPathEntries == 0) {
+              EXPECT_TRUE(entries.count("aaa"));
+              EXPECT_FALSE(entries.count("pp"))
+                  << "Chunk 1 alphabet contains stale chunk 2 values";
+            } else {
+              EXPECT_TRUE(entries.count("pp"));
+              EXPECT_FALSE(entries.count("aaa"))
+                  << "Chunk 2 alphabet contains stale chunk 1 values";
+            }
+            ++dictPathEntries;
+          }));
+
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *expected->childAt(0),
+      *readers.rowReader,
+      kBatchSize,
+      /*totalRows=*/2 * kBatchSize,
+      {E::DICTIONARY, E::DICTIONARY},
+      asRowType(expected->type()),
+      pool());
+  EXPECT_EQ(dictPathEntries, 2);
+}
+
+// Verifies the dictionary alphabet size via TestValue injection.
+DEBUG_ONLY_TEST_P(StringColumnReaderTest, dictionaryPathAlphabetSize) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  constexpr int kRows = 500;
+  auto input = makeRowVector({makeFlatVector<std::string>(kRows, [](auto i) {
+    return std::vector<std::string>{"alpha", "bravo", "charlie"}[i % 3];
+  })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  auto readers = makeReaders(input, scanSpec, stringDecoderZeroCopy);
+
+  int dictPathEntries = 0;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::StringColumnReader::readWithDictionary",
+      std::function<void(const std::vector<std::string_view>*)>(
+          [&](const std::vector<std::string_view>* alphabet) {
+            ++dictPathEntries;
+            std::set<std::string> entries;
+            for (const auto& sv : *alphabet) {
+              entries.insert(std::string(sv));
+            }
+            EXPECT_TRUE(entries.count("alpha"));
+            EXPECT_TRUE(entries.count("bravo"));
+            EXPECT_TRUE(entries.count("charlie"));
+          }));
+
+  using E = VectorEncoding::Simple;
+  validateWithEncodingChecks(
+      *input->childAt(0),
+      *readers.rowReader,
+      kRows,
+      /*totalRows=*/kRows,
+      {E::DICTIONARY},
+      asRowType(input->type()),
+      pool());
+  EXPECT_EQ(dictPathEntries, 1);
+}
+
+// Reactive fallback: chunk 1 is dictionary-encoded, chunk 2 is trivial.
+// A batch spanning both chunks starts on the dict path, encounters the
+// non-dict chunk at the boundary, and must expand already-read dict
+// indices to flat StringViews before reading the rest as flat.
+TEST_P(StringColumnReaderTest, flatEncodingFallback) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // Chunk 1: low-cardinality → dictionary encoding.
+  auto chunk1 = makeRowVector({makeFlatVector<std::string>(500, [](auto i) {
+    return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+  })});
+  // Chunk 2: all unique → trivial encoding.
+  auto chunk2 = makeRowVector({makeFlatVector<std::string>(500, [](auto i) {
+    return fmt::format("unique_value_row_{}_padding_to_avoid_inline", i);
+  })});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  auto expected = makeRowVector({makeFlatVector<std::string>(1000, [](auto i) {
+    if (i < 500) {
+      return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+    }
+    return fmt::format("unique_value_row_{}_padding_to_avoid_inline", i - 500);
+  })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  // Batch size 1000 spans both chunks. The reader starts with dict,
+  // hits the trivial chunk, and must fall back to flat for the whole batch.
+  validate(*expected, *readers.rowReader, 1000);
+}
+
+// Verifies that the reactive fallback from dict to flat preserves nulls
+// correctly. When nullsInReadRange_ covers the full batch, the flat
+// continuation must read from the correct offset without corrupting the
+// bitmap. Regression test for a bug where shifting nullsInReadRange_ in
+// place would corrupt the result nulls returned by getValues.
+TEST_P(StringColumnReaderTest, flatEncodingFallbackWithNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // Chunk 1: low-cardinality with nulls → dictionary encoding.
+  auto chunk1 = makeRowVector({makeFlatVector<std::string>(
+      500,
+      [](auto i) {
+        return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+      },
+      velox::test::VectorMaker::nullEvery(7))});
+
+  // Chunk 2: all unique → trivial encoding, with nulls.
+  auto chunk2 = makeRowVector({makeFlatVector<std::string>(
+      500,
+      [](auto i) {
+        return fmt::format("unique_value_row_{}_padding_to_avoid_inline", i);
+      },
+      velox::test::VectorMaker::nullEvery(11))});
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  auto expected = makeRowVector({makeFlatVector<std::string>(
+      1000,
+      [](auto i) {
+        if (i < 500) {
+          return std::vector<std::string>{"aaa", "bbb", "ccc"}[i % 3];
+        }
+        return fmt::format(
+            "unique_value_row_{}_padding_to_avoid_inline", i - 500);
+      },
+      [](auto i) -> bool {
+        return i < 500 ? (i % 7 == 0) : ((i - 500) % 11 == 0);
+      })});
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*expected->type());
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  validate(*expected, *readers.rowReader, 1000);
+}
+
+// Variable read range scenarios testing transitions between multi-chunk
+// dict reads, mid-chunk dict reads, and flat reads.
+TEST_P(StringColumnReaderTest, variableReadRangeTransitions) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  using E = VectorEncoding::Simple;
+
+  // Scenario 1: multi-chunk dict → mid-chunk dict.
+  // 3 chunks of 500 rows (MC pattern: ~95% common, ~5% other), batch 750.
+  // Batch 1 (0-749): spans chunk 1 (500) + chunk 2 (250) → multi-chunk dict.
+  // Batch 2 (750-1499): mid-chunk 2 (250) + chunk 3 (500) → multi-chunk dict.
+  {
+    const std::string commonValues[] = {
+        std::string(50, 'a'), std::string(50, 'x'), std::string(50, 'm')};
+    const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+
+    std::vector<velox::VectorPtr> chunks;
+    chunks.reserve(3);
+    for (int c = 0; c < 3; ++c) {
+      chunks.push_back(
+          makeRowVector({makeFlatVector<std::string>(500, [&](auto i) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValues[c];
+          })}));
+    }
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(), chunks, writerOptions, /*flushAfterWrite=*/false);
+
+    auto expected =
+        makeRowVector({makeFlatVector<std::string>(1500, [&](auto i) {
+          int c = i / 500;
+          int r = i % 500;
+          return r % 20 == 0 ? otherValues[r % 3] : commonValues[c];
+        })});
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+    validateWithEncodingChecks(
+        *expected->childAt(0),
+        *readers.rowReader,
+        /*batchSize=*/750,
+        /*totalRows=*/1500,
+        {E::DICTIONARY, E::DICTIONARY},
+        asRowType(expected->type()),
+        pool());
+  }
+
+  // Scenario 2: single-chunk dict → mid-chunk dict (no boundary crossing).
+  // 1 chunk of 1000 rows (MC pattern), batch 200.
+  // All 5 batches stay within the same chunk → dict, alphabet reused.
+  {
+    const std::string commonValue(50, 'x');
+    const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+    auto input = makeRowVector({makeFlatVector<std::string>(1000, [&](auto i) {
+      return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+    })});
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(), input, writerOptions, /*flushAfterWrite=*/false);
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*input->type());
+    auto readers = makeReaders(input, file, scanSpec, stringDecoderZeroCopy);
+    validateWithEncodingChecks(
+        *input->childAt(0),
+        *readers.rowReader,
+        /*batchSize=*/200,
+        /*totalRows=*/1000,
+        {E::DICTIONARY,
+         E::DICTIONARY,
+         E::DICTIONARY,
+         E::DICTIONARY,
+         E::DICTIONARY},
+        asRowType(input->type()),
+        pool());
+  }
+
+  // Scenario 3: flat multi-chunk read (non-dict chunks) → mid-chunk dict read.
+  // Chunk 1: unique strings (trivial encoding). Chunk 2: low-cardinality
+  // (dict). Batch 1 (0-399): spans chunk 1 (300) + chunk 2 (100) — chunk 1 is
+  // non-dict,
+  //   so the dict path fails at the start and falls to flat for the whole
+  //   batch.
+  // Batch 2 (400-599): mid-chunk 2, dict-compatible → dict path.
+  {
+    auto chunk1 = makeRowVector({makeFlatVector<std::string>(300, [](auto i) {
+      return fmt::format("unique_row_{}_padding_to_avoid_inline", i);
+    })});
+    const std::string commonValue(50, 'x');
+    const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+    auto chunk2 = makeRowVector({makeFlatVector<std::string>(300, [&](auto i) {
+      return i % 20 == 0 ? otherValues[i % 3] : commonValue;
+    })});
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(),
+        {chunk1, chunk2},
+        writerOptions,
+        /*flushAfterWrite=*/false);
+
+    auto expected =
+        makeRowVector({makeFlatVector<std::string>(600, [&](auto i) {
+          if (i < 300) {
+            return fmt::format("unique_row_{}_padding_to_avoid_inline", i);
+          }
+          auto r = i - 300;
+          return r % 20 == 0 ? otherValues[r % 3] : commonValue;
+        })});
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+    // Batch 1: flat (chunk 1 is trivial). Batch 2: dict (mid-chunk 2).
+    validateWithEncodingChecks(
+        *expected->childAt(0),
+        *readers.rowReader,
+        /*batchSize=*/400,
+        /*totalRows=*/600,
+        {E::FLAT, E::DICTIONARY},
+        asRowType(expected->type()),
+        pool());
+  }
+
+  // Scenario 4: multi-chunk dict → reactive fallback flat → dict recovery.
+  // Chunk 1: dict (MC). Chunk 2: unique (trivial). Chunk 3: dict (MC).
+  // Batch 1 (0-399): spans chunk 1 (400 of 500) → dict.
+  // Batch 2 (400-799): chunk 1 (100) → chunk 2 (300). Chunk 2 non-dict
+  //   → reactive fallback, batch is flat.
+  // Batch 3 (800-1199): chunk 2 (200) → chunk 3 (200). Chunk 2 non-dict
+  //   at start → flat.
+  // Batch 4 (1200-1499): mid-chunk 3, dict → dict recovery.
+  {
+    const std::string commonValue1(50, 'a');
+    const std::string commonValue3(50, 'm');
+    const std::string otherValues[] = {"alpha", "bravo", "charlie"};
+
+    auto chunk1 = makeRowVector({makeFlatVector<std::string>(500, [&](auto i) {
+      return i % 20 == 0 ? otherValues[i % 3] : commonValue1;
+    })});
+    auto chunk2 = makeRowVector({makeFlatVector<std::string>(500, [](auto i) {
+      return fmt::format("unique_chunk2_row_{}_pad_to_avoid_inline", i);
+    })});
+    auto chunk3 = makeRowVector({makeFlatVector<std::string>(500, [&](auto i) {
+      return i % 20 == 0 ? otherValues[i % 3] : commonValue3;
+    })});
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(),
+        {chunk1, chunk2, chunk3},
+        writerOptions,
+        /*flushAfterWrite=*/false);
+
+    auto expected =
+        makeRowVector({makeFlatVector<std::string>(1500, [&](auto i) {
+          if (i < 500) {
+            return i % 20 == 0 ? otherValues[i % 3] : commonValue1;
+          }
+          if (i < 1000) {
+            return fmt::format(
+                "unique_chunk2_row_{}_pad_to_avoid_inline", i - 500);
+          }
+          auto r = i - 1000;
+          return r % 20 == 0 ? otherValues[r % 3] : commonValue3;
+        })});
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+    validateWithEncodingChecks(
+        *expected->childAt(0),
+        *readers.rowReader,
+        /*batchSize=*/400,
+        /*totalRows=*/1500,
+        {E::DICTIONARY, E::FLAT, E::FLAT, E::DICTIONARY},
+        asRowType(expected->type()),
+        pool());
+  }
+}
+
+// Repro for the sparse-row dict-abandon bug. When a projected dict-encoded
+// string column receives a non-dense row set (from a sibling column's
+// filter) and the dictionary read is abandoned mid-batch at a non-dict
+// chunk, the flat encoding fallback must preserve the dict portion's nulls
+// and produce the correct remaining rows. The fallback continuation
+// (readOffset_ advance and the continuation row set) assumed dense rows,
+// and the flat fallback's prepareNulls cleared the dict portion's nulls,
+// which the sparse path writes into resultNulls_.
+TEST_P(StringColumnReaderTest, sparseRowsAcrossChunkAbandonPreservesNulls) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // chunk1: low cardinality with nulls → Nullable→Dictionary (dict path).
+  auto chunk1 = makeRowVector({
+      makeFlatVector<int64_t>(300, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          300,
+          [](auto i) { return std::vector<std::string>{"aaa", "bbb"}[i % 2]; },
+          nullEvery(7)),
+  });
+  // chunk2: all-unique long strings → Trivial (non-dict) → forces abandon.
+  auto chunk2 = makeRowVector({
+      makeFlatVector<int64_t>(300, [](auto i) { return 300 + i; }),
+      makeFlatVector<std::string>(
+          300,
+          [](auto i) {
+            return fmt::format("unique_chunk2_row_{}_pad_to_avoid_inline", i);
+          }),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  // Sibling filter on c0 selects a non-dense set spanning both chunks:
+  // [50,199] in chunk1 (dict, with nulls) and [400,549] in chunk2 (non-dict).
+  auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*readType);
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(50, 199, /*nullAllowed=*/false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(400, 549, /*nullAllowed=*/false));
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintMultiRange>(
+          std::move(ranges), /*nullAllowed=*/false));
+
+  // Full 600-row content for comparison (nulls only in chunk1's c1).
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(600, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          600,
+          [](auto i) {
+            if (i < 300) {
+              return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+            }
+            return fmt::format(
+                "unique_chunk2_row_{}_pad_to_avoid_inline", i - 300);
+          },
+          [](auto i) { return i < 300 && i % 7 == 0; }),
+  });
+
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  // Single batch spans both chunks → the dict read is abandoned mid-batch on
+  // a sparse row set.
+  validateWithFilter(*expected, *readers.rowReader, 600, [](int i) {
+    return (i >= 50 && i <= 199) || (i >= 400 && i <= 549);
+  });
+}
+
+// Like sparseRowsAcrossChunkAbandonPreservesNulls, but the non-dict chunk
+// (the flat encoding fallback portion) ALSO has nulls. This exercises the
+// flat fallback emitting nulls into the shared result null buffer at the
+// output offset left by the dict portion (numValues_), on top of preserving
+// the dict portion's nulls.
+TEST_P(StringColumnReaderTest, sparseRowsAcrossChunkAbandonNullsBothPortions) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  // chunk1: low cardinality with nulls → Nullable→Dictionary (dict path).
+  auto chunk1 = makeRowVector({
+      makeFlatVector<int64_t>(300, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          300,
+          [](auto i) { return std::vector<std::string>{"aaa", "bbb"}[i % 2]; },
+          nullEvery(7)),
+  });
+  // chunk2: all-unique long strings (non-dict → forces abandon) WITH nulls →
+  // Nullable→Trivial. The flat encoding fallback must emit these nulls.
+  auto chunk2 = makeRowVector({
+      makeFlatVector<int64_t>(300, [](auto i) { return 300 + i; }),
+      makeFlatVector<std::string>(
+          300,
+          [](auto i) {
+            return fmt::format("unique_chunk2_row_{}_pad_to_avoid_inline", i);
+          },
+          nullEvery(5)),
+  });
+
+  VeloxWriterOptions writerOptions;
+  writerOptions.enableChunking = true;
+  writerOptions.minStreamChunkRawSize = 0;
+  writerOptions.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*flushLambda=*/[](const StripeProgress&) { return false; },
+        /*chunkLambda=*/[](const StripeProgress&) { return true; });
+  };
+  auto file = test::createNimbleFile(
+      *rootPool(), {chunk1, chunk2}, writerOptions, /*flushAfterWrite=*/false);
+
+  // Sibling filter on c0 selects a non-dense set spanning both chunks:
+  // [50,199] in chunk1 (dict, with nulls) and [400,549] in chunk2 (non-dict,
+  // with nulls).
+  auto readType = ROW({"c0", "c1"}, {BIGINT(), VARCHAR()});
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*readType);
+  std::vector<std::unique_ptr<common::BigintRange>> ranges;
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(50, 199, /*nullAllowed=*/false));
+  ranges.push_back(
+      std::make_unique<common::BigintRange>(400, 549, /*nullAllowed=*/false));
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintMultiRange>(
+          std::move(ranges), /*nullAllowed=*/false));
+
+  // Full 600-row content. Nulls in chunk1 (i % 7 == 0) and chunk2
+  // (chunk2-local index (i - 300) % 5 == 0).
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(600, [](auto i) { return i; }),
+      makeFlatVector<std::string>(
+          600,
+          [](auto i) {
+            if (i < 300) {
+              return std::vector<std::string>{"aaa", "bbb"}[i % 2];
+            }
+            return fmt::format(
+                "unique_chunk2_row_{}_pad_to_avoid_inline", i - 300);
+          },
+          [](auto i) {
+            return (i < 300 && i % 7 == 0) || (i >= 300 && (i - 300) % 5 == 0);
+          }),
+  });
+
+  auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+  validateWithFilter(*expected, *readers.rowReader, 600, [](int i) {
+    return (i >= 50 && i <= 199) || (i >= 400 && i <= 549);
+  });
+}
+
+// Fuzz test: randomizes the number of chunks, rows per chunk, batch size,
+// and null probability. Exercises multi-chunk dict reads with merged
+// alphabets across chunk boundaries.
+// TODO: Add mixed dict/non-dict chunks once the reactive fallback is
+// validated (seed 1373641041).
+TEST_P(StringColumnReaderTest, fuzzMultiChunkDictionary) {
+  const bool stringDecoderZeroCopy = GetParam();
+  if (!stringDecoderZeroCopy) {
+    GTEST_SKIP() << "Dictionary path requires stringDecoderZeroCopy";
+  }
+
+  for (int run = 0; run < 20; ++run) {
+    auto seed = folly::Random::rand32();
+    std::mt19937 rng(seed);
+    const int numChunks = 2 + rng() % 6;
+    const int rowsPerChunk = 100 + rng() % 900;
+    const int batchSize = 50 + rng() % (numChunks * rowsPerChunk);
+    const bool hasNulls = rng() % 3 == 0;
+
+    SCOPED_TRACE(
+        fmt::format(
+            "run={} seed={} numChunks={} rowsPerChunk={} batchSize={} hasNulls={}",
+            run,
+            seed,
+            numChunks,
+            rowsPerChunk,
+            batchSize,
+            hasNulls));
+
+    int totalRows = 0;
+    std::vector<std::vector<std::string>> chunkValues;
+
+    for (int c = 0; c < numChunks; ++c) {
+      std::vector<std::string> values;
+      values.reserve(rowsPerChunk);
+      for (int r = 0; r < rowsPerChunk; ++r) {
+        // All chunks use dict-compatible data (low cardinality) so the
+        // multi-chunk merged-alphabet path is exercised. Per-chunk alphabet
+        // varies to test alphabet merging with different entries.
+        // FIXME: Add mixed dict/non-dict chunks once the reactive fallback
+        // bug (seed 1373641041) is fixed.
+        const std::string dictValues[] = {
+            fmt::format("dict_alpha_chunk{}_pad", c),
+            fmt::format("dict_bravo_chunk{}_pad", c),
+            fmt::format("dict_charlie_chunk{}_pad", c)};
+        values.push_back(dictValues[rng() % 3]);
+      }
+      chunkValues.push_back(std::move(values));
+      totalRows += rowsPerChunk;
+    }
+
+    // Build the expected flat vector from all chunks.
+    auto expected = makeRowVector({makeFlatVector<std::string>(
+        totalRows,
+        [&](auto i) {
+          int chunkIdx = i / rowsPerChunk;
+          int rowIdx = i % rowsPerChunk;
+          return chunkValues[chunkIdx][rowIdx];
+        },
+        hasNulls ? nullEvery(7) : nullptr)});
+
+    // Build chunk vectors for writing. Use global null indices so the
+    // null pattern matches the expected vector.
+    std::vector<velox::VectorPtr> chunkVectors;
+    for (int c = 0; c < numChunks; ++c) {
+      const auto& vals = chunkValues[c];
+      const auto chunkStart = c * rowsPerChunk;
+      auto nullFunc = [&](auto i) { return (chunkStart + i) % 7 == 0; };
+      chunkVectors.push_back(makeRowVector({makeFlatVector<std::string>(
+          rowsPerChunk,
+          [&](auto i) { return vals[i]; },
+          hasNulls ? std::function<bool(velox::vector_size_t)>(nullFunc)
+                   : nullptr)}));
+    }
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(), chunkVectors, writerOptions, /*flushAfterWrite=*/false);
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+    validate(*expected, *readers.rowReader, batchSize);
+  }
+}
+
+// Fuzz test for both legacy and zero-copy paths. Verifies data correctness
+// with randomized chunk shapes, batch sizes, and null patterns. Runs for
+// both param values (legacy does flat reads, zero-copy may take dict path).
+TEST_P(StringColumnReaderTest, fuzzMultiChunkReadCorrectness) {
+  const bool stringDecoderZeroCopy = GetParam();
+
+  for (int run = 0; run < 20; ++run) {
+    auto seed = folly::Random::rand32();
+    std::mt19937 rng(seed);
+    const int numChunks = 2 + rng() % 5;
+    const int rowsPerChunk = 100 + rng() % 500;
+    const int batchSize = 50 + rng() % (numChunks * rowsPerChunk);
+    const bool hasNulls = rng() % 3 == 0;
+
+    SCOPED_TRACE(
+        fmt::format(
+            "run={} seed={} numChunks={} rowsPerChunk={} batchSize={} "
+            "hasNulls={} zeroCopy={}",
+            run,
+            seed,
+            numChunks,
+            rowsPerChunk,
+            batchSize,
+            hasNulls,
+            stringDecoderZeroCopy));
+
+    int totalRows = 0;
+    std::vector<std::vector<std::string>> chunkValues;
+
+    for (int c = 0; c < numChunks; ++c) {
+      std::vector<std::string> values;
+      values.reserve(rowsPerChunk);
+      for (int r = 0; r < rowsPerChunk; ++r) {
+        // Unique strings per row so both legacy and zero-copy paths use
+        // the flat read path. This verifies chunking correctness
+        // independent of the dictionary optimization.
+        values.push_back(fmt::format("val_c{}_r{}_pad_to_avoid_inline", c, r));
+      }
+      chunkValues.push_back(std::move(values));
+      totalRows += rowsPerChunk;
+    }
+
+    auto expected = makeRowVector({makeFlatVector<std::string>(
+        totalRows,
+        [&](auto i) {
+          int chunkIdx = i / rowsPerChunk;
+          int rowIdx = i % rowsPerChunk;
+          return chunkValues[chunkIdx][rowIdx];
+        },
+        hasNulls ? nullEvery(7) : nullptr)});
+
+    std::vector<velox::VectorPtr> chunkVectors;
+    for (int c = 0; c < numChunks; ++c) {
+      const auto& vals = chunkValues[c];
+      const auto chunkStart = c * rowsPerChunk;
+      auto nullFunc = [&](auto i) { return (chunkStart + i) % 7 == 0; };
+      chunkVectors.push_back(makeRowVector({makeFlatVector<std::string>(
+          rowsPerChunk,
+          [&](auto i) { return vals[i]; },
+          hasNulls ? std::function<bool(velox::vector_size_t)>(nullFunc)
+                   : nullptr)}));
+    }
+
+    VeloxWriterOptions writerOptions;
+    writerOptions.enableChunking = true;
+    writerOptions.minStreamChunkRawSize = 0;
+    writerOptions.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          /*flushLambda=*/[](const StripeProgress&) { return false; },
+          /*chunkLambda=*/[](const StripeProgress&) { return true; });
+    };
+    auto file = test::createNimbleFile(
+        *rootPool(), chunkVectors, writerOptions, /*flushAfterWrite=*/false);
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*expected->type());
+    auto readers = makeReaders(expected, file, scanSpec, stringDecoderZeroCopy);
+    validate(*expected, *readers.rowReader, batchSize);
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(
+    StringColumnReaderTestSuite,
+    StringColumnReaderTest,
+    testing::Values(false, true),
+    [](const testing::TestParamInfo<bool>& info) {
+      return info.param ? "zeroCopy" : "legacy";
+    });
+
+} // namespace
+} // namespace facebook::nimble
