@@ -37,7 +37,7 @@ jobs:
         working-directory: nimble
     steps:
       - name: "Restore Build Cache"
-        uses: apache/infrastructure-actions/stash/restore@0731ee889b6301db2001a2a307b4fe4e4f8d3dc8
+        uses: apache/infrastructure-actions/stash/restore@273b783e1c02894d757b1905cf4ef3d0ebae745e
         with:
           path: '${{ env.CCACHE_DIR }}'
           key: ccache-ubuntu-release-default
